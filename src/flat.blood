@@ -1,0 +1,377 @@
+// 2D sketches: loops of points, their booleans and offsets, and what is extruded from them.
+
+namespace bob.flat
+
+pub const JOIN: u8 = 0
+pub const CUT: u8 = 1
+pub const COMMON: u8 = 2
+/// What `a` goes round counter-clockwise, once or more, and `b` not.
+const AROUND: u8 = 3
+/// What an odd number of loops of `a` goes round (a loop in another is a hole, and one in that an
+/// island) and none of `b`.
+pub const NESTED: u8 = 4
+
+@inline(never)
+fn flat(p: (f64, f64)) -> bob.math.V3 {
+    bob.math.v3(p.0, p.1, 0.0)
+}
+
+/// Whether a point is inside the result, by how often the loops of `a` and of `b` go round it.
+@inline(never)
+fn within(rule: u8, a: i32, b: i32) -> bool {
+    match rule {
+        JOIN => a != 0 || b != 0,
+        CUT => a != 0 && b == 0,
+        COMMON => a != 0 && b != 0,
+        AROUND => a > 0 && b <= 0,
+        _ => a & 1 != 0 && b == 0,
+    }
+}
+
+/// The sides of both sketches, those of `b` first, how many those are, and how large it all is.
+fn sides(a: Vec<Vec<(f64, f64)>>, b: Vec<Vec<(f64, f64)>>) -> (Vec<(bob.math.V3, bob.math.V3)>, u64, f64) {
+    let out: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    let own = 0u64
+    let size: f64 = 0.0
+    let k = 0u64
+    while k < 2 {
+        let ls = if k == 0 { b } else { a }
+        own = out.len()
+        for l in ls {
+            let p0: (f64, f64) = if l.is_empty() { (0.0, 0.0) } else { l[l.len() - 1] }
+            let pp = flat(p0)
+            let qi = 0u64
+            while qi < l.len() {
+                let q = flat(l[qi])
+                size = size.max(q.max(q.neg()).max_comp())
+                out.push((pp, q))
+                pp = q
+                qi += 1
+            }
+        }
+        k += 1
+    }
+    (out, own, size)
+}
+
+/// Twice the area of the triangle a, b, p in the plane, above 0 where p is on the left.
+fn side(a: bob.math.V3, b: bob.math.V3, p: bob.math.V3) -> f64 {
+    b.sub(a).cross(p.sub(a)).z
+}
+
+/// Whether it is inside the result on the left of the piece from u to v, and on its right. `ends` are
+/// the sides, the first `own` those of `b`. The piece is part of those numbered in `on`. The others
+/// pass its middle on one side, however near: a point beside it could be beyond the next one.
+@inline(never)
+fn inside(ends: Vec<(bob.math.V3, bob.math.V3)>, own: u64, rule: u8, u: bob.math.V3, v: bob.math.V3, whose: Vec<u64>, on: [u64]) -> (bool, bool) {
+    let m = u.lerp(v, 0.5)
+    let d = v.sub(u)
+    // How often the loops of `a` and of `b` go round the left and the right.
+    let left = [0i32; 2]
+    let right = [0i32; 2]
+    let j = 0u64
+    while j < ends.len() {
+        let a = ends[j].0
+        let b = ends[j].1
+        let up = b.sub(m).dot(d) > 0.0
+        if (a.sub(m).dot(d) > 0.0) != up {
+            let k = ((if j < own { 1u64 } else { 0u64 }) % 2)
+            let is_on = false
+            let oi = 0u64
+            while oi < on.len() {
+                if whose[on[oi]] == j {
+                    is_on = true
+                    break
+                }
+                oi += 1
+            }
+            if is_on || (side(a, b, m) > 0.0) == up {
+                let wk = if up { 1i32 } else { -1i32 }
+                left[k] = left[k] + wk
+                if !is_on {
+                    right[k] = right[k] + wk
+                }
+            }
+        }
+        j += 1
+    }
+    (within(rule, left[0], left[1]), within(rule, right[0], right[1]))
+}
+
+/// How far along the way from a to b (0 to 1) x is, or -1 if it is farther than `eps` from it.
+@inline(never)
+pub fn along(a: bob.math.V3, b: bob.math.V3, x: bob.math.V3, eps: f64) -> f64 {
+    let d = b.sub(a)
+    let t = x.sub(a).dot(d) / bob.math.fmax(d.len2(), 1e-300)
+    if t >= 0.0 && t <= 1.0 && a.add(d.mul(t)).sub(x).len() <= eps { t } else { -1.0 }
+}
+
+/// The loops round what `rule` makes of `a` and `b`, with the inside on their left: outlines
+/// counter-clockwise, holes clockwise. All sides are cut where they meet; the pieces that have the
+/// inside on one side only are the outline.
+@inline(never)
+pub fn r#region(a: Vec<Vec<(f64, f64)>>, b: Vec<Vec<(f64, f64)>>, rule: u8) -> Vec<Vec<(f64, f64)>> {
+    let (ends, own, size) = sides(a, b)
+    let eps = size * 1e-8
+    let pts: Vec<bob.math.V3> = Vec.new()
+    let ids = bob.mesh.PGrid.for_weld(eps, ends.len())
+    // The pieces the points cut the sides in, as the numbers of their ends, and the side of each.
+    let cuts: Vec<u64> = Vec.new()
+    let whose: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < ends.len() {
+        let p = ends[i].0
+        let q = ends[i].1
+        // The points on this side: how far along, and their numbers.
+        let far: Vec<u64> = Vec.new()
+        let on: Vec<u32> = Vec.new()
+        let j = 0u64
+        while j < ends.len() {
+            let r = ends[j].0
+            let s = ends[j].1
+            // Twice as far apart as they reach.
+            if p.add(q).sub(r.add(s)).len() > p.sub(q).len() + r.sub(s).len() + eps * 4.0 {
+                j += 1
+                continue
+            }
+            // Where an end of the other is on this one, and else where they cross.
+            let touch = i == j
+            let t0 = along(p, q, r, eps)
+            let u = along(p, q, s, eps)
+            let k = 0u64
+            while k < 2 {
+                let tt = if k == 0 { t0 } else { u }
+                let x = if k == 0 { r } else { s }
+                if tt >= 0.0 {
+                    far.push(bob.math.fkey(tt))
+                    on.push(ids.join(x, eps, mut pts))
+                    touch = true
+                }
+                k += 1
+            }
+            let n = side(r, s, p)
+            let o = side(r, s, q)
+            if !touch && along(r, s, p, eps) < 0.0 && along(r, s, q, eps) < 0.0 && side(p, q, r) * side(p, q, s) < 0.0 && n * o < 0.0 {
+                let tt = n / (n - o)
+                far.push(bob.math.fkey(tt))
+                on.push(ids.join(p.lerp(q, tt), eps, mut pts))
+            }
+            j += 1
+        }
+        let order = bob.math.sort_order(far)
+        let k = 1u64
+        while k < order.len() {
+            let u = on[order[k - 1]]
+            let v = on[order[k]]
+            if u != v {
+                cuts.push(bob.math.ekey(u, v))
+                whose.push(i)
+            }
+            k += 1
+        }
+        i += 1
+    }
+    let order = bob.math.sort_order(cuts)
+    // The outline, each piece once, as the numbers of the points it goes from and to.
+    let keys: Vec<u64> = Vec.new()
+    let from = 0u64
+    let k = 0u64
+    while k < order.len() {
+        let c = cuts[order[k]]
+        if k + 1 < order.len() && cuts[order[k + 1]] == c {
+            k += 1
+            continue
+        }
+        let u = c >> 32
+        let v = c & 0xffff_ffff
+        let (l, r) = inside(ends, own, rule, pts[u], pts[v], whose, order[from..k + 1])
+        if l != r {
+            keys.push(if l { c } else { (v << 32) | u })
+        }
+        k += 1
+        from = k
+    }
+    bob.math.sort_dedup(mut keys)
+    // Round from piece to piece; where several meet, along the edge of the same inside.
+    let res: Vec<Vec<(f64, f64)>> = Vec.new()
+    let used: Vec<bool> = bob.math.filled(keys.len(), false)
+    let i = 0u64
+    while i < keys.len() {
+        let l: Vec<(f64, f64)> = Vec.new()
+        let k = i
+        while !used[k] {
+            used[k] = true
+            let key = keys[k]
+            let p = pts[(key >> 32) & 0xffff_ffff]
+            let here = pts[key & 0xffff_ffff]
+            l.push((p.x, p.y))
+            let back = p.sub(here)
+            let least = 9.0
+            let from = (key & 0xffff_ffff) << 32
+            let j = 0u64
+            while j < keys.len() && keys[j] < from {
+                j += 1
+            }
+            let from_hi = from >> 32
+            while j < keys.len() && (keys[j] >> 32) == from_hi {
+                let d = pts[keys[j] & 0xffff_ffff].sub(here)
+                let g = d.cross(back).z.atan2(d.dot(back))
+                let g = if g <= 0.0 { g + 2.0 * bob.math.PI } else { g }
+                if g < least {
+                    least = g
+                    k = j
+                }
+                j += 1
+            }
+        }
+        let o = tidy(l)
+        if bob.csg.area2(o).abs() > eps * size {
+            res.push(o)
+        }
+        i += 1
+    }
+    res
+}
+
+/// The loop without points that are on the line through the two next to them.
+@inline(never)
+pub fn tidy(from: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let size = 0.0
+    for p in from {
+        size = bob.math.fmax(size, bob.math.fmax(p.0.abs(), p.1.abs()))
+    }
+    let l: Vec<(f64, f64)> = Vec.new()
+    loop {
+        // The first time the loop itself, then what is left of it.
+        let n = l.len()
+        let o: Vec<(f64, f64)> = Vec.new()
+        let m = if n == 0 { from.len() } else { l.len() }
+        let i = 0u64
+        while i < m {
+            let a_pt = if o.is_empty() {
+                if n == 0 { from[m - 1] } else { l[m - 1] }
+            } else {
+                o[o.len() - 1]
+            }
+            let b_pt = if n == 0 { from[i] } else { l[i] }
+            let c_pt = if i + 1 < m {
+                if n == 0 { from[i + 1] } else { l[i + 1] }
+            } else if o.is_empty() {
+                if n == 0 { from[0] } else { l[0] }
+            } else {
+                o[0]
+            }
+            let a = flat(a_pt)
+            let b = flat(b_pt)
+            let c = flat(c_pt)
+            if b.sub(a).cross(c.sub(a)).z.abs() > size * 2e-8 * a.sub(c).len() {
+                o.push(b_pt)
+            }
+            i += 1
+        }
+        l = o
+        if l.len() == n || l.len() < 3 {
+            return l
+        }
+    }
+}
+
+/// The loops moved outward by `d`, or inward below 0. Corners that open are a point, or cut off when
+/// that is more than 4 `d` away; or with `segs` arcs of so many sides for a quarter turn.
+@inline(never)
+pub fn offset(ls: Vec<Vec<(f64, f64)>>, d: f64, segs: u64) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = Vec.new()
+    let holes: Vec<Vec<(f64, f64)>> = Vec.new()
+    let nls = ls.len()
+    for l0 in ls {
+        let l = tidy(l0)
+        let turned = bob.csg.area2(l) < 0.0
+        let hole = turned && nls > 1
+        if turned {
+            l.reverse()
+        }
+        let o: Vec<(f64, f64)> = Vec.new()
+        let i = 0u64
+        while i < l.len() {
+            let (b, u, v, _, _) = bob.ops.corner(l, i)
+            let n = bob.math.v3(-u.1, u.0, 0.0)
+            let m = bob.math.v3(v.1, -v.0, 0.0)
+            let g = n.cross(m).z.atan2(n.dot(m))
+            let k = 1.0 + n.dot(m)
+            if g * d < 0.0 {
+                // It closes: what this goes round the wrong way is dropped after.
+                o.push((b.0 + n.x * d, b.1 + n.y * d))
+                o.push((b.0, b.1))
+                o.push((b.0 + m.x * d, b.1 + m.y * d))
+            } else if segs > 0 {
+                let s = bob.math.clamp((g.abs() * segs.to_f64() * 2.0 / bob.math.PI - 1e-9).ceil(), 1.0, segs.to_f64()).to_u64()
+                let j = 0u64
+                while j <= s {
+                    let t = g * j.to_f64() / s.to_f64()
+                    let xx = n.x * t.cos() - n.y * t.sin()
+                    let yy = n.x * t.sin() + n.y * t.cos()
+                    o.push((b.0 + xx * d, b.1 + yy * d))
+                    j += 1
+                }
+            } else if k >= 0.125 {
+                let nm = n.add(m)
+                o.push((b.0 + nm.x * (d / k), b.1 + nm.y * (d / k)))
+            } else {
+                o.push((b.0 + n.x * d, b.1 + n.y * d))
+                o.push((b.0 + m.x * d, b.1 + m.y * d))
+            }
+            i += 1
+        }
+        if hole { holes.push(o) } else { out.push(o) }
+    }
+    r#region(out, holes, AROUND)
+}
+
+/// The prism between z0 and z1 over loops from `region`.
+pub fn extrude(ls: Vec<Vec<(f64, f64)>>, z0: f64, z1: f64) -> bob.mesh.Mesh {
+    let m = bob.mesh.Mesh.new()
+    if ls.is_empty() {
+        return m
+    }
+    let rings: Vec<Vec<bob.math.V3>> = Vec.new()
+    for l in ls {
+        let r: Vec<bob.math.V3> = bob.math.room(l.len())
+        for p in l {
+            r.push(flat(p))
+        }
+        let p0 = r[r.len() - 1]
+        let p = p0
+        for q in r {
+            bob.ops.add_face(mut m, [
+                bob.math.v3(p.x, p.y, z0),
+                bob.math.v3(q.x, q.y, z0),
+                bob.math.v3(q.x, q.y, z1),
+                bob.math.v3(p.x, p.y, z1),
+            ])
+            p = q
+        }
+        rings.push(r)
+    }
+    let fs = match bob.csg.triangulate_loops(move rings, bob.math.vf(0.0, 0.0, 1.0), 0.0) {
+        .Some(fs) => fs,
+        .None => Vec.new(),
+    }
+    for f in fs {
+        let top: Vec<bob.math.V3> = bob.math.room(f.len())
+        let low: Vec<bob.math.V3> = bob.math.room(f.len())
+        let i = 0u64
+        while i < f.len() {
+            top.push(bob.math.v3(f[i].x, f[i].y, z1))
+            low.push(bob.math.v3(f[f.len() - 1 - i].x, f[f.len() - 1 - i].y, z0))
+            i += 1
+        }
+        bob.ops.add_face(mut m, top)
+        bob.ops.add_face(mut m, low)
+    }
+    if fs.is_empty() {
+        m.faces.clear()
+    }
+    bob.mesh.weld(mut m, 1e-12)
+    bob.csg.split_nonmanifold(mut m)
+    m
+}

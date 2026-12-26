@@ -1,0 +1,502 @@
+// unwrap(): image coordinates (UVs) for a part, its surface cut into pieces that lie flat.
+//
+// A piece starts as the largest triangle left and grows over the edges that turn no more than an
+// angle. A new corner goes where the triangles around it, unfolded into the plane, put it on average.
+// A triangle that this would squeeze or draw out too far, or that would lie on the piece, is left for
+// another one. So cylinders and cones unroll as they are, a ball opens like a peel, and nothing folds
+// or overlaps.
+
+namespace bob.unwrap
+
+/// How much shorter or longer than on the part something may be.
+const LIMIT: f64 = 1.25;
+
+/// No half-edge.
+const NONE: u32 = std.u32.MAX;
+
+/// The half-edge after h in its triangle.
+fn nx(h: u64) -> u64 {
+    if h % 3 == 2 { h - 2 } else { h + 1 }
+}
+
+/// Half-edge h is side h % 3 of triangle h / 3.
+struct Net {
+    vs: Vec<bob.math.V3>,
+    ts: Vec<[u32; 3]>,
+    /// Each half-edge's other one, or NONE where the surface is cut.
+    twin: Vec<u32>,
+    /// The place in the plane of the corner each half-edge starts at.
+    uv: Vec<bob.math.V3>,
+    /// The number of each triangle's piece from 1 on, or 0.
+    piece: Vec<u32>,
+}
+
+/// Whether triangles a and b, counter-clockwise, have no more than an edge in common.
+@inline(never)
+fn apart(a: [bob.math.V3; 3], b: [bob.math.V3; 3], eps: f64) -> bool {
+    beside(a, b, eps) || beside(b, a, eps)
+}
+
+fn beside(a: [bob.math.V3; 3], b: [bob.math.V3; 3], eps: f64) -> bool {
+    let i = 0u64;
+    while i < 3 {
+        let p = a[i]
+        let d = a[if i == 2 { 0 } else { i + 1 }].sub(p)
+        let e = eps * d.len()
+        let j = 0u64;
+        let ok = true
+        while j < 3 {
+            if d.cross(b[j].sub(p)).z > e {
+                ok = false
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+@inline(never)
+fn Net.vert(n: Net, h: u64) -> u32 {
+    n.ts[h / 3][h % 3]
+}
+
+@inline(never)
+fn Net.at(n: Net, h: u64) -> bob.math.V3 {
+    n.vs[n.vert(h).to_u64()]
+}
+
+fn Net.tw(n: Net, h: u64) -> u64 {
+    n.twin[h].to_u64()
+}
+
+/// The triangle of half-edge g laid on it: how far along its third corner is and how high, and how
+/// long g is.
+@inline(never)
+fn Net.lay(n: Net, g: u64) -> bob.math.V3 {
+    let a = n.at(g)
+    let e = n.at(nx(g)).sub(a)
+    let f = n.at(nx(nx(g))).sub(a)
+    let l = e.len()
+    bob.math.v3(f.dot(e) / l, e.cross(f).len() / l, l)
+}
+
+/// Where the third corner of the triangle across half-edge h goes when it is unfolded.
+@inline(never)
+fn Net.unfold(n: Net, h: u64) -> bob.math.V3 {
+    let t = n.lay(n.tw(h))
+    let p = n.uv[nx(h)]
+    let d = n.uv[h].sub(p)
+    let x = t.x / t.z
+    let y = t.y / d.len()
+    p.add(bob.math.v3(d.x * x - d.y * y, d.y * x + d.x * y, 0.0))
+}
+
+/// Whether the triangle of half-edge h lies in the plane at u without too much change.
+fn Net.fits(n: Net, h: u64, u: [bob.math.V3; 3]) -> bool {
+    let l = n.lay(h)
+    let s = u[1].sub(u[0]).mul(1.0 / l.z)
+    let t = u[2].sub(u[0]).sub(s.mul(l.x)).mul(1.0 / l.y)
+    // The squares of the longest and the shortest that a unit length becomes.
+    let m = (s.len2() + t.len2()) * 0.5
+    let d = s.cross(t).z
+    let r = bob.math.fmax(m * m - d * d, 0.0).sqrt()
+    d > 0.0 && m + r < LIMIT * LIMIT && m - r > 1.0 / (LIMIT * LIMIT)
+}
+
+/// The new corner c of the triangle across half-edge h, seen from all the triangles of piece n around it.
+fn Net.middle(n: Net, h: u64, pi: u32, c: bob.math.V3, near: f64) -> bob.math.V3 {
+    let g = n.tw(h)
+    let sum = c
+    let count: f64 = 1.0
+    let side = 0u64
+    while side < 2 {
+        let right = side == 1
+        // Side k of the triangle comes to the corner, or leaves it. What is across comes next.
+        let k = if right { nx(nx(g)) } else { nx(g) }
+        let rr = 0u64
+        while rr < 64 {
+            let j = n.tw(k)
+            if j == NONE.to_u64() || j / 3 == g / 3 || n.piece[j / 3] != 0 {
+                break
+            }
+            let p = nx(j)
+            let q = nx(nx(j))
+            let far = if right { q } else { p }
+            k = if right { p } else { q }
+            let o = n.tw(far)
+            if o != NONE.to_u64() && n.piece[o / 3] == pi {
+                let pp = n.unfold(o)
+                if pp.to(c) <= near {
+                    sum = sum.add(pp)
+                    count = count + 1.0
+                }
+            }
+            rr = rr + 1
+        }
+        side = side + 1
+    }
+    sum.mul(1.0 / count)
+}
+
+/// The corner that half-edge k starts at lies at p, for piece n.
+fn Net.lie(mut n: Net, k: u64, p: bob.math.V3, pi: u32, mut pos: Vec<(u32, bob.math.V3)>) {
+    n.uv[k] = p
+    pos[n.vert(k).to_u64()] = (pi, p)
+}
+
+/// Grows piece n from triangle `first`, and gives its triangles.
+@inline(never)
+fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec<Vec<u32>>, mut pos: Vec<(u32, bob.math.V3)>) -> Vec<u64> {
+    let got: Vec<u64> = Vec.new()
+    let queue: Vec<u64> = Vec.new()
+    queue.push(first * 3)
+    let i = 0u64
+    while i < queue.len() {
+        let h = queue[i]
+        i = i + 1
+        // The first triangle lies on its own first side.
+        let start = got.is_empty()
+        let g = if start { h } else { n.tw(h) }
+        if g == NONE.to_u64() || n.piece[g / 3] != 0 {
+            continue
+        }
+        let w = n.vert(nx(nx(g)))
+        let l = n.lay(g)
+        let u: [bob.math.V3; 3] = if start {
+            [bob.math.V3.zero(), bob.math.v3(l.z, 0.0, 0.0), bob.math.v3(l.x, l.y, 0.0)]
+        } else {
+            let c0 = n.unfold(h)
+            let near = bob.math.fmax(l.x.abs(), l.y) * 0.6
+            let old = pos[w.to_u64()]
+            let c = if old.0 == pi && old.1.to(c0) <= near { old.1 } else { n.middle(h, pi, c0, near) }
+            [n.uv[nx(h)], n.uv[h], c]
+        }
+        if !n.fits(g, u) {
+            continue
+        }
+        // The other triangles of the piece in the cells it is in.
+        let lo = u[0].min(u[1]).min(u[2])
+        let hi = u[0].max(u[1]).max(u[2])
+        let ks: Vec<u64> = Vec.new()
+        let y0 = bob.mesh.PGrid.along(lo.y, cell)
+        let y1 = bob.mesh.PGrid.along(hi.y, cell) + 1
+        let x0 = bob.mesh.PGrid.along(lo.x, cell)
+        let x1 = bob.mesh.PGrid.along(hi.x, cell) + 1
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                let hx = bob.math.hash32((x & 0xffff_ffff).to_u32() ^ bob.math.hash32((y & 0xffff_ffff).to_u32()))
+                ks.push((hx.to_u64() & (cells.len() - 1)))
+                x = x + 1
+            }
+            y = y + 1
+        }
+        let clear = true
+        let ki = 0u64
+        while ki < ks.len() && clear {
+            let kk = ks[ki]
+            let ti = 0u64
+            while ti < cells[kk].len() && clear {
+                let t = cells[kk][ti].to_u64()
+                if n.piece[t] == pi {
+                    let startuv = t * 3
+                    let tv = [n.uv[startuv], n.uv[startuv + 1], n.uv[startuv + 2]]
+                    if !apart(u, tv, eps) {
+                        clear = false
+                    }
+                }
+                ti = ti + 1
+            }
+            ki = ki + 1
+        }
+        if clear {
+            n.piece[g / 3] = pi
+            got.push(g / 3)
+            for k in ks {
+                cells[k].push((g / 3).to_u32())
+            }
+            let k = g
+            let q = 0u64
+            while q < 3 {
+                n.lie(k, u[q], pi, mut pos)
+                if k != g || start {
+                    queue.push(k)
+                }
+                k = nx(k)
+                q = q + 1
+            }
+        }
+    }
+    got
+}
+
+/// Turns the piece of triangles `got` so that the box around it is small, and higher than wide,
+/// with its corner at 0. Gives the size of the box.
+@inline(never)
+fn Net.square(mut n: Net, got: Vec<u64>) -> bob.math.V3 {
+    // The edges on its outline: where each starts, and where it ends.
+    let ps: Vec<bob.math.V3> = Vec.new()
+    let qs: Vec<bob.math.V3> = Vec.new()
+    for t in got {
+        let h = t * 3
+        while h < t * 3 + 3 {
+            let o = n.tw(h)
+            let p = n.uv[h]
+            let q = n.uv[nx(h)]
+            let oin = o == NONE.to_u64() || n.piece[o / 3] != n.piece[t]
+            let qin = if o == NONE.to_u64() { false } else {
+                n.uv[nx(o)].to(p) + n.uv[o].to(q) > 0.0
+            }
+            if oin || qin {
+                ps.push(p)
+                qs.push(q)
+            }
+            h = h + 1
+        }
+    }
+    let best: (f64, bob.math.V3) = (1e300, bob.math.V3.zero())
+    let i = 0u64
+    while i < ps.len() {
+        let d = qs[i].sub(ps[i]).norm()
+        let q = turned(ps, d)
+        let ext = bob.mesh.extent(q)
+        let s = ext.1.sub(ext.0)
+        if s.x * s.y < best.0 * 0.999999 {
+            // Another quarter turn if it is wider than high.
+            best = (s.x * s.y, if s.x > s.y { bob.math.v3(-d.y, d.x, 0.0) } else { d })
+        }
+        i = i + (ps.len() / 64 + 1)
+    }
+    let q = turned(ps, best.1)
+    let ext = bob.mesh.extent(q)
+    let lo = ext.0
+    for t in got {
+        let h = t * 3
+        while h < t * 3 + 3 {
+            n.uv[h] = along(n.uv[h], best.1).sub(lo)
+            h = h + 1
+        }
+    }
+    ext.1.sub(lo)
+}
+
+/// p turned so that direction d is along x.
+@inline(never)
+fn along(p: bob.math.V3, d: bob.math.V3) -> bob.math.V3 {
+    bob.math.v3(p.dot(d), d.cross(p).z, 0.0)
+}
+
+/// The points turned so.
+@inline(never)
+fn turned(ps: Vec<bob.math.V3>, d: bob.math.V3) -> Vec<bob.math.V3> {
+    let out: Vec<bob.math.V3> = bob.math.room(ps.len())
+    for p in ps {
+        out.push(along(p, d))
+    }
+    out
+}
+
+/// How high something `wide` lies on the outline from its i-th place on, the first one beyond it, and
+/// the height of the last one below it.
+@inline(never)
+fn level(sky: Vec<(f64, f64)>, i: u64, wide: f64) -> (f64, u64, f64) {
+    let end = (sky[i].0 + wide) * (1.0 - 1e-12)
+    let y = 0.0
+    let low = 0.0
+    let j = i
+    while j < sky.len() && sky[j].0 < end {
+        low = sky[j].1
+        y = bob.math.fmax(y, low)
+        j = j + 1
+    }
+    (y, j, low)
+}
+
+/// Puts boxes of the sizes in `size`, in `order` and `pad` larger each way, into a strip `wide`: each
+/// upright or lying, where its top is lowest. `at` gets their corners, with z 1 where one lies. Gives
+/// how far they reach.
+fn pack(size: Vec<bob.math.V3>, order: Vec<u64>, pad: f64, wide: f64, mut at: Vec<bob.math.V3>) -> f64 {
+    // The outline of what is there: from each x on, its height.
+    let sky: Vec<(f64, f64)> = [(0.0f64, 0.0f64)].to_vec()
+    let reach = 0.0
+    for b in order {
+        // Even ways are upright at a place in the outline, odd ones lying.
+        let su = size[b].add(bob.math.V3.splat(pad))
+        let best: (f64, u64) = (1e300, 0u64)
+        let i = 0u64
+        while i < sky.len() * 2 {
+            let sx = if i % 2 == 0 { su.x } else { su.y }
+            let sy = if i % 2 == 0 { su.y } else { su.x }
+            let y = level(sky, i / 2, sx).0 + sy
+            if y < best.0 && (i < 2 || sky[i / 2].0 + sx <= wide) {
+                best = (y, i)
+            }
+            i = i + 1
+        }
+        let sz = if best.1 % 2 == 0 { 0.0 } else { 1.0 }
+        let sx = if best.1 % 2 == 0 { su.x } else { su.y }
+        let sy = if best.1 % 2 == 0 { su.y } else { su.x }
+        let from = best.1 / 2
+        let lv = level(sky, from, sx)
+        let y = lv.0
+        let to = lv.1
+        let last = lv.2
+        let x = sky[from].0
+        at[b] = bob.math.v3(x, y, sz)
+        reach = bob.math.fmax(reach, bob.math.fmax(x + sx, y + sy) - pad)
+        let next: Vec<(f64, f64)> = bob.math.room(sky.len() + 2)
+        let i = 0u64
+        while i < sky.len() {
+            let l = sky[i]
+            if i == from {
+                next.push((x, y + sy))
+            }
+            if i < from || i >= to {
+                next.push(l)
+            }
+            // What is left of the last one it covers; nothing starts at the right end.
+            if i + 1 == to && x + sx < wide {
+                next.push((x + sx, last))
+            }
+            i = i + 1
+        }
+        sky.clear()
+        for item in next {
+            sky.push(item)
+        }
+    }
+    reach
+}
+
+/// The UVs of m as `More::uv` has them, in the unit square: cut where it turns more than `angle`
+/// degrees, the pieces `margin` apart. Empty if that leaves them no room.
+@inline(never)
+pub fn unwrap(m: bob.mesh.Mesh, angle: f64, margin: f64) -> Vec<bob.math.V3> {
+    let pair = m.tri_mesh()
+    let vs = pair.0
+    let ts = pair.1
+    let n = ts.len()
+    let ext = bob.mesh.extent(vs)
+    let long = ext.0.to(ext.1)
+    let twin = bob.math.filled32(n * 3, NONE)
+    let uvs = bob.math.filled(n * 3, bob.math.v3(0.0, 0.0, 1.0))
+    let pieces = bob.math.filled32(n, 0)
+    let net = Net { vs, ts, twin, uv: uvs, piece: pieces }
+    // Of each half-edge the edge, and of each triangle its direction, twice as long as its area.
+    let keys: Vec<u64> = bob.math.room(n * 3)
+    let dir: Vec<bob.math.V3> = bob.math.room(n)
+    let area = 0.0
+    let h = 0u64
+    while h < n * 3 {
+        let u = net.vert(h)
+        let v = net.vert(nx(h))
+        keys.push(bob.math.ekey(u, v))
+        if h % 3 == 0 {
+            let p = net.vs[u.to_u64()]
+            let d = bob.math.tri_normal(p, net.vs[v.to_u64()], net.vs[net.vert(nx(nx(h))).to_u64()])
+            area = area + d.len() * 0.5
+            dir.push(d)
+        }
+        h = h + 1
+    }
+    let order = bob.math.sort_order(keys)
+    let tight = bob.math.deg(angle).cos() - 1e-9
+    let tiny = long * long * 1e-10
+    let i = 0u64
+    while i < order.len() {
+        let g = order[i]
+        let j = i + 1
+        while j < order.len() && keys[order[j]] == keys[g] {
+            j = j + 1
+        }
+        if j - i == 2 {
+            let hh = order[i + 1]
+            let a = dir[g / 3]
+            let b = dir[hh / 3]
+            if net.vert(g) != net.vert(hh) && bob.math.fmin(a.len(), b.len()) > tiny && a.dot(b) >= tight * a.len() * b.len() {
+                net.twin[g] = hh.to_u32()
+                net.twin[hh] = g.to_u32()
+            }
+        }
+        i = j
+    }
+    keys.clear()
+    for d in dir {
+        // Rounded, so that it does not matter where the part is.
+        keys.push(bob.math.fkey(-(d.len() / (long * long) * 1e7).round()))
+    }
+    let room_for = 64u64
+    while room_for < n {
+        room_for = room_for * 2
+    }
+    let cells = bob.math.lists(room_for)
+    let cell = bob.math.fmax((area / (if n > 1 { n } else { 1 }).to_f64()).sqrt() * 2.0, long / 64.0)
+    let pos = bob.math.filled(net.vs.len(), (0u32, bob.math.V3.zero()))
+    let size: Vec<bob.math.V3> = Vec.new()
+    let ord2 = bob.math.sort_order(keys)
+    for t in ord2 {
+        if net.piece[t] == 0 && dir[t].len() > tiny {
+            let got = net.grow(t, (size.len() + 1).to_u32(), cell, long * 1e-9, mut cells, mut pos)
+            let sq = net.square(got)
+            size.push(sq)
+        }
+    }
+    // The highest first, in strips of several widths.
+    keys.clear()
+    let widest = 0.0
+    for s in size {
+        widest = bob.math.fmax(widest, s.x)
+        keys.push(bob.math.fkey(-s.y))
+    }
+    let order2 = bob.math.sort_order(keys)
+    let at = bob.math.filled(size.len(), bob.math.V3.zero())
+    // Gaps as wide as the margin is of the whole: they grow until they are.
+    let pad = 0.0
+    let reach = 0.0
+    let more = true
+    let count = size.len().to_f64().sqrt()
+    while more {
+        if pad * count > area.sqrt() * 50.0 || margin * count >= 1.0 {
+            at.clear()
+            break
+        }
+        pad = margin * reach * 1.0005
+        let best: (f64, f64) = (1e300, 0.0)
+        let k = 0u64
+        while k < 13 {
+            let wide = if k > 11 { best.1 } else { bob.math.fmax(widest + pad, (area.sqrt() + pad * count) * (k.to_f64() * 0.06 + 0.9)) }
+            reach = pack(size, order2, pad, wide, mut at)
+            if reach < best.0 {
+                best = (reach, wide)
+            }
+            k = k + 1
+        }
+        more = pad < margin * reach
+    }
+    // Of each triangle the corners, then their places.
+    let out: Vec<bob.math.V3> = Vec.new()
+    let limit = if at.len() < size.len() { 0 } else { n * 6 }
+    let i = 0u64
+    while i < limit {
+        let h = (i / 6) * 3 + i % 3
+        let k = net.piece[i / 6].to_u64()
+        let p = net.uv[h]
+        let v = if i % 6 < 3 {
+            net.at(h)
+        } else if k == 0 {
+            p
+        } else {
+            let a = at[k - 1]
+            let s = size[k - 1]
+            let pp = if a.z > 0.0 { bob.math.v3(s.y - p.y, p.x, 0.0) } else { p }
+            let pp = pp.add(a).mul(1.0 / reach)
+            bob.math.v3(pp.x, pp.y, 1.0)
+        }
+        out.push(v)
+        i = i + 1
+    }
+    out
+}

@@ -1,0 +1,23 @@
+// Decimal text to number.
+//
+// Only `parse_f64` is needed by the other Blood modules; the big-integer rounding and
+// float-formatting internals of Rattle's `num.rt` are not ported here (formatting goes through
+// `bob.text.put_*` and Blood's `std.text.push_f64_*`).
+
+namespace bob.num
+
+/// Decimal text to the nearest number, as `parse::<f64>` reads it.
+@inline(never)
+pub fn parse_f64(s: str) -> Option<f64> {
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(s)
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+test "parse_f64 basics" {
+    assert parse_f64("1.5") == .Some(1.5)
+    assert parse_f64("-2e3") == .Some(-2000.0)
+    assert parse_f64("nope") is .None
+}

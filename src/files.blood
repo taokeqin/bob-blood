@@ -1,0 +1,1195 @@
+// The file formats beside GLB, OBJ, STL and 3MF. What is fixed of each is a pattern in files.txt, which
+// `fill` goes through; the solids of a STEP file are made here.
+
+namespace bob.files
+
+// The patterns, by their numbers for `unpacked`: of STEP the parts around the solids,
+// then its entities; 3MF; then PLY and those that follow it in `cli::WRITES`.
+const STEP: u64 = 7
+const VERTEX: u64 = 12
+const EDGE: u64 = 13
+const SIDE: u64 = 14
+const LOOP: u64 = 15
+const PLANE: u64 = 16
+const FACE: u64 = 17
+const SHELL: u64 = 18
+const HOLLOW: u64 = 19
+const SOLID: u64 = 20
+const VOIDS: u64 = 21
+const STYLED: u64 = 22
+const MF3: u64 = 3
+const PLY: u64 = 23
+// The head of a drawing, then a view and a measure of it.
+const DRAWING: u64 = 30
+// The end of a STEP file.
+const END: u64 = 33
+
+// The lists in `Fill::known`. For each side of the triangles, 3 to one: the side that runs back along it, or
+// `u64::MAX`; the group in one plane that it is in, `ns` has their normals; and the number of the edge
+// that runs back along it, or `u64::MAX` once it is in an outline.
+const TWIN: u64 = 0
+const FLAT: u64 = 1
+const EDGES: u64 = 6
+// For each vertex: its piece, as `find` has it; its number in the file; and how many outlines leave it.
+const PIECE: u64 = 2
+const MADE: u64 = 4
+const LEAVE: u64 = 5
+// For each group: a side of it.
+const FIRST: u64 = 3
+
+/// What a pattern is filled with.
+struct Fill {
+    /// All the packed texts.
+    texts: Vec<u8>,
+    out: str,
+    parts: Vec<(str, bob.mesh.Mesh)>,
+    /// The part, and the vector whose numbers come next.
+    part: u64,
+    at: bob.math.V3,
+    /// Lists made beforehand, and what is added to the numbers of a STEP file.
+    lists: [str; 2],
+    base: u64,
+    /// What the next entity of a STEP file is made with: numbers of others, a list of more, which
+    /// `fill` empties, and a word.
+    ids: [u64; 3],
+    list: Vec<u64>,
+    word: str,
+    /// What a measure of a drawing says.
+    label: str,
+    /// How many triangles its lines were held against.
+    work: u64,
+    /// The normal of the plane that is looked at.
+    along: bob.math.V3,
+    /// The mesh of the part that `load` read last, each vertex with its normal if they are asked for,
+    /// and how many vertices there were in the parts before it, if its triangles count from there.
+    sh: bob.export.Shaded,
+    from: u64,
+    /// What is known of the mesh: lists of `wide` numbers each, as `TWIN` and so on say.
+    known: Vec<u64>,
+    wide: u64,
+    /// Lists of entities.
+    lots: Vec<Vec<u64>>,
+    /// Vertices and triangles in all.
+    all: [u64; 2],
+    /// Whether this is the first round of a loop.
+    start: bool,
+    /// How a mesh is read: 0 as it is, 1 with normals, about the pivot of its part and Y up, 2 as a
+    /// closed solid; how large it gets, and that pivot.
+    kind: u64,
+    size: f64,
+    mid: bob.math.V3,
+    /// What a number is rounded to, as in `Dot`.
+    fine: f64,
+}
+
+/// A text in quotes for STEP: letters outside ASCII are written by their numbers.
+struct Step {
+    s: str,
+}
+
+impl bob.text.Piece for Step {
+    @inline(never)
+    fn put_to(st: Self, mut out: str) {
+        out.push("'")
+        for c: u32 in st.s.chars() {
+            if c >= 32u32 && c < 127u32 {
+                if c == 39u32 {
+                    out.push("'")
+                } else if c == 92u32 {
+                    out.push("\\")
+                }
+                std.text.push_scalar(mut out, c)
+            } else {
+                out.push("\\X4\\")
+                let k = 0u32
+                while k < 4 {
+                    bob.export.put_hex(mut out, c.to_u64() >> (24u32 - k * 8))
+                    k += 1
+                }
+                out.push("\\X0\\")
+            }
+        }
+        out.push("'")
+    }
+}
+
+/// A number to a part of 1 / `.1`, with a point if `.2`, as STEP wants it.
+struct Dot {
+    x: f64,
+    k: f64,
+    point: bool,
+}
+
+impl bob.text.Piece for Dot {
+    @inline(never)
+    fn put_to(d: Self, mut out: str) {
+        let at = out.len()
+        bob.text.put_f64((d.x * d.k).round() / d.k + 0.0, mut out)
+        if d.point && bob.text.find(out, ".", at).is_none() {
+            out.push(".")
+        }
+    }
+}
+
+/// An empty shaded mesh.
+@inline(never)
+fn no_mesh() -> bob.export.Shaded {
+    bob.export.Shaded { pos: Vec.new(), nrm: Vec.new(), idx: Vec.new(), uv: Vec.new(), fan: Vec.new() }
+}
+
+    @inline(never)
+    fn Fill.new(move parts: Vec<(str, bob.mesh.Mesh)>, to: u64) -> Fill {
+        // The texts are unpacked from the first on, and 3MF is an early one.
+        let end = if to == 3 { MF3 + 1 } else { bob.packed.STARTS.len() - 1 }
+        Fill {
+            texts: bob.uv.inflate(bob.packed.DATA, bob.packed.STARTS[end].to_u64()),
+            out: "",
+            parts: parts,
+            part: 0,
+            at: bob.math.V3.zero(),
+            lists: ["", ""],
+            base: 0,
+            ids: [0; 3],
+            list: Vec.new(),
+            word: "",
+            label: "",
+            work: 0,
+            along: bob.math.V3.zero(),
+            sh: no_mesh(),
+            from: 0,
+            known: Vec.new(),
+            wide: 0,
+            lots: Vec.new(),
+            all: [0; 2],
+            start: true,
+            kind: 0,
+            size: 1.0,
+            mid: bob.math.V3.zero(),
+            fine: 1e9,
+        }
+    }
+
+    /// Adds pattern `k`.
+    @inline(never)
+    fn Fill.add(mut f: Fill, k: u64) {
+        let from = bob.packed.STARTS[k].to_u64()
+        let to = bob.packed.STARTS[k + 1].to_u64()
+        let _ = f.fill(from, to)
+    }
+
+    /// Goes through the pattern from byte `i` of the texts to `end`, or to the end of the loop there.
+    @inline(never)
+    fn Fill.fill(mut f: Fill, i0: u64, end: u64) -> u64 {
+        let i = i0
+        while i < end {
+            let c = f.texts[i]
+            i += 1
+            if c == 126u8 {
+                let c2 = f.texts[i]
+                i += 1
+                if c2 == 41u8 {
+                    return i
+                }
+                if c2 == 112u8 || c2 == 118u8 || c2 == 110u8 || c2 == 116u8 {
+                    i = f.rounds(c2, i, end)
+                } else {
+                    i = f.one(c2, i)
+                }
+            } else {
+                std.text.push_scalar(mut f.out, c.to_u32())
+            }
+        }
+        i
+    }
+
+    /// Adds what letter `c` of a pattern stands for. The digits after some letters are at `i`; returns the
+    /// place after them.
+    @inline(always)
+    fn Fill.one(mut f: Fill, c: u8, i0: u64) -> u64 {
+        let i = i0
+        if f.part >= f.parts.len() {
+            return i
+        }
+        match c {
+            59u8 => bob.text.put1(mut f.out, "\n"),
+            // Between the names and the files of a zip archive.
+            102u8 => bob.text.put1(mut f.out, "\u{1}"),
+            120u8 | 121u8 | 122u8 => {
+                let ax = f.at.axis((c & 3).to_u64())
+                f.number(ax)
+            }
+            105u8 => bob.text.put1(mut f.out, f.part),
+            106u8 => bob.text.put1(mut f.out, f.part + 1),
+            74u8 => bob.text.put1(mut f.out, f.part + 2),
+            109u8 => {
+                let xml = bob.export.Xml { s: f.parts[f.part].1.mat.view().name.clone() }
+                bob.text.put1(mut f.out, xml)
+            }
+            72u8 => {
+                let cc = bob.export.mean_color(f.parts[f.part].1.mat.view())
+                for x in [cc.x, cc.y, cc.z] {
+                    bob.export.put_channel(mut f.out, x)
+                }
+            }
+            86u8 => bob.text.put1(mut f.out, f.all[0]),
+            84u8 => bob.text.put1(mut f.out, f.all[1]),
+            87u8 => bob.text.put1(mut f.out, f.all[0] * 3),
+            // The triangles of all parts count on.
+            48u8 => {
+                f.sh.pos.clear()
+                f.from = 0
+            }
+            108u8 | 117u8 => {
+                let ext = bob.mesh.extent(f.sh.pos)
+                let a = f.place(ext.0)
+                let b = f.place(ext.1)
+                f.at = if c == 108u8 { a.min(b) } else { a.max(b) }
+            }
+            113u8 => bob.text.put1(mut f.out, f.word.clone()),
+            107u8 => bob.text.put1(mut f.out, f.label.clone()),
+            97u8 | 98u8 | 99u8 => {
+                let ix = ((c & 31) - 1).to_u64()
+                bob.text.put1(mut f.out, f.ids[ix])
+            }
+            38u8 => {
+                let ix = 0u64
+                while ix < f.list.len() {
+                    let k = f.list[ix]
+                    bob.text.put2(mut f.out, if ix > 0 { ",#" } else { "#" }, k)
+                    ix += 1
+                }
+                f.list.clear()
+            }
+            61u8 => {
+                f.base = f.base + 1
+                bob.text.put3(mut f.out, "#", f.base, "=")
+            }
+            45u8 => {
+                let v = f.base - (f.texts[i] & 15).to_u64()
+                bob.text.put2(mut f.out, "#", v)
+                i += 1
+            }
+            44u8 if f.start => {}
+            44u8 => bob.text.put1(mut f.out, ","),
+            67u8 => {
+                let mc = bob.export.mean_color(f.parts[f.part].1.mat.view())
+                f.at = srgb3(mc)
+            }
+            68u8 => {
+                let mc = bob.export.mean_color(f.parts[f.part].1.mat.view())
+                let cc = srgb3(mc).mul(255.0)
+                f.at = bob.math.v3(cc.x.round(), cc.y.round(), cc.z.round())
+            }
+            76u8 => {
+                let mc = bob.export.mean_color(f.parts[f.part].1.mat.view())
+                f.at = mc
+            }
+            69u8 => {
+                let mt = f.parts[f.part].1.mat.view()
+                let em = mt.emissive
+                let es = mt.emission_strength
+                f.at = em.mul(es)
+            }
+            77u8 => {
+                let mt = f.parts[f.part].1.mat.view()
+                f.at = bob.math.v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission))
+            }
+            85u8 => {
+                let mt = f.parts[f.part].1.mat.view()
+                let see = bob.math.v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission))
+                f.at = bob.math.V3.splat(1.0).sub(see)
+            }
+            80u8 => f.at = bob.export.yup(f.mid).mul(f.size),
+            83u8 => {
+                let step = Step { s: f.parts[f.part].0.clone() }
+                bob.text.put1(mut f.out, step)
+            }
+            78u8 => {
+                let xml = bob.export.Xml { s: f.parts[f.part].0.clone() }
+                bob.text.put1(mut f.out, xml)
+            }
+            81u8 => {
+                let nm = f.parts[f.part].0.clone()
+                bob.text.put1(mut f.out, bob.text.quoted(nm, true))
+            }
+            73u8 => {
+                let nm = f.parts[f.part].0.clone()
+                let ss = f.ident(nm)
+                bob.text.put1(mut f.out, ss)
+            }
+            104u8 => {
+                let pp = std.mem.take(mut f.parts)
+                let pair = pp[f.part]
+                f.load(pair.0, pair.1)
+                f.parts = move pp
+            }
+            65u8 => bob.text.put1(mut f.out, f.lists[0].clone()),
+            66u8 => bob.text.put1(mut f.out, f.lists[1].clone()),
+            35u8 => {
+                let n = 0u64
+                while i < f.texts.len() && f.texts[i] >= 48u8 && f.texts[i] <= 57u8 {
+                    n = n * 10 + (f.texts[i] & 15).to_u64()
+                    i += 1
+                }
+                bob.text.put2(mut f.out, "#", f.base + n)
+            }
+            _ => {}
+        }
+        i
+    }
+
+    @inline(never)
+    fn Fill.number(mut f: Fill, x: f64) {
+        let dot = Dot { x: x, k: f.fine, point: f.base > 0 }
+        bob.text.put1(mut f.out, dot)
+    }
+
+    /// Makes the part, vertex, normal or triangle `k` the current one.
+    @inline(never)
+    fn Fill.next(mut f: Fill, what: u8, k: u64) {
+        f.start = k == 0
+        f.fine = if what == 110u8 { 1e4 } else if f.kind == 2 { 1e6 } else { 1e9 }
+        if what == 112u8 {
+            f.part = k
+        } else if what == 118u8 {
+            f.at = f.place(f.sh.pos[k])
+        } else if what == 110u8 {
+            f.at = bob.export.yup(f.sh.nrm[k])
+        } else {
+            let i0 = f.sh.idx[k * 3].to_u64() + f.from
+            let i1 = f.sh.idx[k * 3 + 1].to_u64() + f.from
+            let i2 = f.sh.idx[k * 3 + 2].to_u64() + f.from
+            f.at = bob.math.v3(i0.to_f64(), i1.to_f64(), i2.to_f64())
+        }
+    }
+
+    /// Goes through what follows from `i` on to its `~)` once for each part, vertex, normal or triangle,
+    /// and returns the place after it.
+    @inline(never)
+    fn Fill.rounds(mut f: Fill, what: u8, i0: u64, end: u64) -> u64 {
+        let n = if what == 112u8 {
+            f.parts.len()
+        } else if what == 118u8 {
+            f.sh.pos.len()
+        } else if what == 110u8 {
+            f.sh.nrm.len()
+        } else {
+            f.sh.idx.len() / 3
+        }
+        let k = 0u64
+        while k < n {
+            f.next(what, k)
+            let _ = f.fill(i0, end)
+            k += 1
+        }
+        // To the end of the loop.
+        let i = i0
+        let deep = 1u64
+        while deep > 0 && i < end {
+            if f.texts[i] == 126u8 {
+                i += 1
+                let c = f.texts[i]
+                if c == 41u8 {
+                    deep -= 1
+                } else if c == 112u8 || c == 118u8 || c == 110u8 || c == 116u8 {
+                    deep += 1
+                }
+            }
+            i += 1
+        }
+        i
+    }
+
+    /// Where vertex `v` of the part goes.
+    @inline(never)
+    fn Fill.place(f: Fill, v: bob.math.V3) -> bob.math.V3 {
+        (if f.kind == 1 { bob.export.yup(v.sub(f.mid)) } else { v }).mul(f.size)
+    }
+
+    /// Reads the mesh of a part.
+    @inline(never)
+    fn Fill.load(mut f: Fill, name: str, m: bob.mesh.Mesh) {
+        let _ = name
+        f.from = f.from + f.sh.pos.len()
+        f.mid = bob.export.part_pivot(m, 0)
+        let extra: Vec<u32> = Vec.new()
+        f.sh = if f.kind == 1 {
+            bob.export.weld(bob.export.shade(m), mut extra)
+        } else {
+            let pair = m.tri_mesh()
+            let pos = pair.0
+            let ts = pair.1
+            let idx: Vec<u32> = Vec.new()
+            for t in ts {
+                idx.push(t[0])
+                idx.push(t[1])
+                idx.push(t[2])
+            }
+            let _ = extra
+            bob.export.Shaded { pos: pos, nrm: Vec.new(), idx: idx, uv: Vec.new(), fan: Vec.new() }
+        }
+        let n = f.sh.idx.len() / 3
+        if f.kind == 0 {
+            f.all = [f.from + f.sh.pos.len(), f.all[1] + n]
+        } else {
+            f.from = 0
+            f.all = [f.sh.pos.len(), n]
+        }
+    }
+
+    /// The name of a part as an identifier, not that of another part.
+    @inline(never)
+    fn Fill.ident(f: Fill, name: str) -> str {
+        let s: str = ""
+        let b: [u8] = name
+        for c in b {
+            if s.is_empty() && !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) {
+                bob.text.put1(mut s, "p")
+            }
+            let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            if alpha {
+                std.text.push_scalar(mut s, c.to_u32())
+            } else {
+                bob.text.put1(mut s, "_")
+            }
+        }
+        if !bob.text.is(s, name) {
+            bob.text.put2(mut s, "_", f.part)
+            loop {
+                let any = false
+                let pi = 0u64
+                while pi < f.parts.len() {
+                    let p = f.parts[pi]
+                    if bob.text.is(p.0, s) {
+                        any = true
+                    }
+                    pi += 1
+                }
+                if !any {
+                    break
+                }
+                bob.text.put1(mut s, "_")
+            }
+        }
+        s
+    }
+
+/// A colour of linear light as sRGB, to four places.
+@inline(never)
+fn srgb3(c: bob.math.V3) -> bob.math.V3 {
+    bob.math.v3(srgb4(c.x), srgb4(c.y), srgb4(c.z))
+}
+
+@inline(never)
+fn srgb4(x: f64) -> f64 {
+    (bob.math.clamp(bob.render.srgb(x), 0.0, 1.0) * 1e4).round() / 1e4
+}
+
+// ------------------------------------------------------------------ flat faces
+
+/// The side after `s` in its triangle.
+@inline(never)
+fn after(s: u64) -> u64 {
+    if s % 3 == 2 { s - 2 } else { s + 1 }
+}
+
+/// Whether no number of `a` is above that of `b`.
+@inline(never)
+fn under(a: bob.math.V3, b: bob.math.V3) -> bool {
+    a.x <= b.x && a.y <= b.y && a.z <= b.z
+}
+
+/// Makes the numbers of `a` as low as those of `b`.
+@inline(never)
+fn lower(mut a: bob.math.V3, b: bob.math.V3) {
+    a = a.min(b)
+}
+
+    /// Number `s` of list `k`, or `u64::MAX` for that of nothing.
+    @inline(never)
+    fn Fill.of(f: Fill, k: u64, s: u64) -> u64 {
+        if s == std.u64.MAX { s } else { f.known[k * f.wide + s] }
+    }
+
+    @inline(never)
+    fn Fill.set(mut f: Fill, k: u64, s: u64, to: u64) {
+        f.known[k * f.wide + s] = to
+    }
+
+    /// Finds which triangles lie in one plane, and for each side the one that runs back along it.
+    @inline(never)
+    fn Fill.flats(mut f: Fill) {
+        let keys: Vec<u64> = Vec.new()
+        let s = 0u64
+        while s < f.sh.idx.len() {
+            let a = f.sh.idx[s]
+            let b = f.sh.idx[after(s)]
+            keys.push(bob.math.ekey(a, b))
+            s += 1
+        }
+        f.wide = if keys.len() > f.sh.pos.len() { keys.len() } else { f.sh.pos.len() }
+        f.known = bob.math.filled(f.wide * 7, std.u64.MAX)
+        let ord = bob.math.sort_order(keys)
+        let i = 1u64
+        while i < ord.len() {
+            let a = ord[i - 1]
+            let b = ord[i]
+            let k = keys[a]
+            let nxt = i + 1
+            let more_next = nxt < ord.len() && keys[ord[nxt]] == k
+            let prev = i.wrapping_sub(2)
+            let more_prev = prev < ord.len() && keys[ord[prev]] == k
+            if keys[b] == k && f.sh.idx[a] != f.sh.idx[b] && !more_next && !more_prev {
+                f.set(TWIN, a, b)
+                f.set(TWIN, b, a)
+            }
+            i += 1
+        }
+        keys.clear()
+        // The largest triangle that is left says where the next plane is.
+        let nt = f.sh.idx.len() / 3
+        let t = 0u64
+        while t < nt {
+            let s0 = t * 3
+            let ac = f.across(s0)
+            keys.push(bob.math.fkey(ac.len2()) ^ std.u64.MAX)
+            t += 1
+        }
+        let ext = bob.mesh.extent(f.sh.pos)
+        let lo = ext.0
+        let hi = ext.1
+        let tol = hi.sub_far(lo).len() * 2e-8
+        f.sh.nrm.clear()
+        let order = bob.math.sort_order(keys)
+        for t in order {
+            let s0 = t * 3
+            f.along = f.across(s0).norm()
+            f.at = f.corner(s0)
+            f.list.push(s0)
+            let g = f.sh.nrm.len()
+            while (f.list.try_pop()) is .Some(s1) {
+                if f.level(s1, tol) {
+                    let cur = s1
+                    let j = 0u64
+                    while j < 3 {
+                        f.set(FLAT, cur, g)
+                        let b = f.of(TWIN, cur)
+                        if b != std.u64.MAX {
+                            f.list.push(b)
+                        }
+                        cur = after(cur)
+                        j += 1
+                    }
+                    if f.sh.nrm.len() == g {
+                        f.sh.nrm.push(f.along)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the triangle of side `s` has no group and lies in the plane through `at` across `along`,
+    /// with the side in it, by `tol`.
+    @inline(never)
+    fn Fill.level(f: Fill, s: u64, tol: f64) -> bool {
+        let a = f.across(s)
+        let wide = a.len() > tol * f.way(s).len()
+        let flat = f.of(FLAT, s) == std.u64.MAX
+        let corner_pt = f.corner(after(after(s)))
+        let dist = corner_pt.sub(f.at).dot_far(f.along)
+        flat && dist.abs() <= tol && !(wide && a.dot_far(f.along) <= 0.0)
+    }
+
+    /// The vertex that side `s` starts from.
+    @inline(never)
+    fn Fill.start(f: Fill, s: u64) -> u64 {
+        f.sh.idx[s].to_u64()
+    }
+
+    @inline(never)
+    fn Fill.corner(f: Fill, s: u64) -> bob.math.V3 {
+        f.sh.pos[f.start(s)]
+    }
+
+    /// The way along side `s`.
+    @inline(never)
+    fn Fill.way(f: Fill, s: u64) -> bob.math.V3 {
+        f.corner(after(s)).sub_far(f.corner(s))
+    }
+
+    /// The normal of the triangle of side `s`, as long as twice its area.
+    @inline(never)
+    fn Fill.across(f: Fill, s: u64) -> bob.math.V3 {
+        f.way(s).cross_far(f.way(after(s)))
+    }
+
+    /// Whether side `s` is on the outline of its group.
+    @inline(never)
+    fn Fill.rim(f: Fill, s: u64) -> bool {
+        let twin = f.of(TWIN, s)
+        f.of(FLAT, twin) != f.of(FLAT, s)
+    }
+
+// ------------------------------------------------------------------ STEP
+
+    /// Adds the entities of pattern `k`, made with `a`, and gives the number of the last.
+    @inline(never)
+    fn Fill.put(mut f: Fill, k: u64, a: u64) -> u64 {
+        f.ids[0] = a
+        f.add(k)
+        f.base
+    }
+
+    /// Adds the point and vertex `v`, unless they are there. Gives the number of the vertex, that of the
+    /// point is one less.
+    @inline(never)
+    fn Fill.vertex(mut f: Fill, v: u64) -> u64 {
+        if f.of(MADE, v) == 0 {
+            f.at = f.sh.pos[v]
+            let k = f.put(VERTEX, 0)
+            f.set(MADE, v, k)
+        }
+        f.of(MADE, v)
+    }
+
+    /// Empties both lists.
+    @inline(never)
+    fn Fill.fresh(mut f: Fill) {
+        f.lists[0] = ""
+        f.lists[1] = ""
+    }
+
+    /// Makes list `k` of `lots`, which is empty then, the one for the next entity.
+    @inline(never)
+    fn Fill.open(mut f: Fill, k: u64) {
+        std.mem.swap(mut f.list, mut f.lots[k])
+    }
+
+    /// The side of the outline after `s`: on round its end, through the triangles of the group there.
+    @inline(never)
+    fn Fill.on(f: Fill, s0: u64) -> u64 {
+        let s = after(s0)
+        while !f.rim(s) {
+            s = after(f.of(TWIN, s))
+        }
+        s
+    }
+
+    /// Whether an outline that goes on from side `s` to `t` needs a vertex there: not where only two
+    /// outlines meet and go straight on.
+    @inline(never)
+    fn Fill.bends(f: Fill, s: u64, t: u64) -> bool {
+        let a = f.way(s)
+        let b = f.way(t)
+        f.of(LEAVE, f.start(t)) != 2 || a.dot(b) <= 0.0 || a.cross(b).len() > 1e-6 * a.len() * b.len()
+    }
+
+    /// Adds the edge that goes from side `s` to the vertex that side `t` starts from.
+    @inline(never)
+    fn Fill.edge(mut f: Fill, s: u64, t: u64) -> u64 {
+        let a = f.vertex(f.start(s))
+        let bt = f.vertex(f.start(t))
+        f.ids[2] = bt
+        f.ids[1] = a
+        f.at = f.corner(t).sub(f.corner(s)).norm()
+        f.put(EDGE, a - 1)
+    }
+
+    /// Adds the outline of a group that goes round from side `from`, where it bends, to `lots`.
+    @inline(never)
+    fn Fill.outline(mut f: Fill, from: u64) {
+        let g = f.of(FLAT, from)
+        let s = from
+        let sum = bob.math.V3.zero()
+        loop {
+            let e = f.of(EDGES, s)
+            let first = s
+            loop {
+                f.set(EDGES, s, std.u64.MAX)
+                sum = sum.add(f.corner(s).cross(f.way(s)))
+                let t = f.on(s)
+                let last = s
+                s = t
+                if f.bends(last, t) {
+                    f.word = "F"
+                    if e == 0 {
+                        e = f.edge(first, t)
+                        // For the side that comes back along it.
+                        let twin = f.of(TWIN, last)
+                        f.set(EDGES, twin, e)
+                        f.word = "T"
+                    }
+                    break
+                }
+            }
+            let k = f.put(SIDE, e)
+            f.list.push(k)
+            if s == from {
+                break
+            }
+        }
+        f.set(FIRST, g, from)
+        f.word = if sum.dot(f.sh.nrm[g]) > 0.0 { "OUTER_" } else { "" }
+        let k = f.put(LOOP, 0)
+        f.lots[g].push(k)
+    }
+
+    /// Adds a face for each group, and lists those of each piece in `lots`, by the root of the piece
+    /// after all groups.
+    @inline(never)
+    fn Fill.faces(mut f: Fill) {
+        let n = f.sh.pos.len()
+        let m = f.sh.idx.len()
+        let k0 = MADE * f.wide
+        let k = k0
+        while k < f.known.len() {
+            f.known[k] = 0
+            k += 1
+        }
+        let s = 0u64
+        while s < m {
+            if f.rim(s) {
+                let v = f.start(s)
+                let lv = f.of(LEAVE, v)
+                f.set(LEAVE, v, lv + 1)
+            }
+            s += 1
+        }
+        let g = f.sh.nrm.len()
+        f.lots.clear()
+        while f.lots.len() < g + n {
+            let empty: Vec<u64> = Vec.new()
+            f.lots.push(move empty)
+        }
+        let s = 0u64
+        while s < m {
+            if f.rim(s) {
+                let t = f.on(s)
+                let ed = f.of(EDGES, t)
+                if ed != std.u64.MAX && f.bends(s, t) {
+                    f.outline(t)
+                }
+            }
+            s += 1
+        }
+        let i = 0u64
+        while i < g {
+            let s = f.of(FIRST, i)
+            f.at = f.sh.nrm[i]
+            let v = f.start(s)
+            let k0 = f.vertex(v) - 1
+            f.open(i)
+            let k1 = f.put(PLANE, k0)
+            let k2 = f.put(FACE, k1)
+            let r = f.of(PIECE, v)
+            f.lots[g + r].push(k2)
+            i += 1
+        }
+    }
+
+    /// Widens the box of the piece with root `r` to `p`: its lowest corner, and the highest with other
+    /// signs.
+    @inline(never)
+    fn Fill.widen(mut f: Fill, r: u64, p: bob.math.V3) {
+        lower(mut f.sh.nrm[r], p)
+        let neg = p.neg()
+        lower(mut f.sh.nrm[r + 1], neg)
+    }
+
+    /// Whether the box of the piece at `r` is in that at `o`.
+    @inline(never)
+    fn Fill.holds(f: Fill, o: u64, r: u64) -> bool {
+        under(f.sh.nrm[o], f.sh.nrm[r]) && under(f.sh.nrm[o + 1], f.sh.nrm[r + 1])
+    }
+
+    /// Adds a solid for each piece of the mesh, one inside out as a hollow of the smallest around it, and
+    /// its look. Lists the two in `lists`.
+    @inline(never)
+    fn Fill.solids(mut f: Fill) {
+        // The look was the last entity.
+        let style = f.base
+        let piece = bob.mesh.shells_of(f.sh.idx.view_of(), f.sh.pos.len())
+        let v = 0u64
+        while v < piece.len() {
+            let r = bob.mesh.find(mut piece, v)
+            f.set(PIECE, v, r)
+            v += 1
+        }
+        f.faces()
+        let g = f.sh.nrm.len()
+        // The box of each piece, for which the normals are not needed any more, and six times its volume.
+        f.sh.nrm = bob.math.filled(f.sh.pos.len() * 2, bob.math.V3.splat(1e300))
+        let size: Vec<f64> = bob.math.filled(f.sh.pos.len(), 0.0)
+        let s = 0u64
+        while s < f.sh.idx.len() {
+            let v = f.start(s)
+            let r = f.of(PIECE, v)
+            let p = f.corner(s)
+            f.widen(r * 2, p)
+            if s % 3 == 0 {
+                size[r] += p.dot(f.across(s))
+            }
+            s += 1
+        }
+        let roots: Vec<u64> = Vec.new()
+        let r = 0u64
+        while r < size.len() {
+            f.open(g + r)
+            if !f.list.is_empty() {
+                let k = f.put(SHELL, 0)
+                f.set(MADE, r, k)
+                roots.push(r)
+            }
+            r += 1
+        }
+        for r in roots {
+            if size[r] > 0.0 {
+                continue
+            }
+            let to = std.u64.MAX
+            for o in roots {
+                let v = size[o]
+                let smaller = to == std.u64.MAX || v < size[to]
+                if v > 0.0 && smaller && f.holds(o * 2, r * 2) {
+                    to = o
+                }
+            }
+            if to != std.u64.MAX {
+                let made = f.of(MADE, r)
+                let k = f.put(HOLLOW, made)
+                f.lots[g + to].push(k)
+                size[r] = 0.0
+            }
+        }
+        f.fresh()
+        for r in roots {
+            if size[r] != 0.0 {
+                f.open(g + r)
+                let made = f.of(MADE, r)
+                let k0 = f.put(if f.list.is_empty() { SOLID } else { VOIDS }, made)
+                bob.text.put3(mut f.lists[0], ",", "#", k0)
+                f.ids[1] = style
+                let k1 = f.put(STYLED, 0)
+                bob.text.put3(mut f.lists[1], bob.text.sep(), "#", k1)
+            }
+        }
+    }
+
+    /// STEP (ISO 10303-21, AP214) in millimetres, Z up: a solid of plane faces for each piece of a part,
+    /// with the name and the colour of the part. Several parts are an assembly.
+    @inline(never)
+    fn Fill.step(mut f: Fill) {
+        f.add(STEP)
+        f.base = 20
+        let one = f.parts.len() < 2
+        if !one {
+            f.add(STEP + 3)
+        }
+        let i = 0u64
+        while i < f.parts.len() {
+            f.part = i
+            let pp = std.mem.take(mut f.parts)
+            let pair = pp[i]
+            f.load(pair.0, pair.1)
+            f.parts = move pp
+            f.add(STEP + 1)
+            f.base = f.base + 7
+            for p in mut f.sh.pos {
+                p = p.mul(f.size)
+            }
+            f.flats()
+            f.solids()
+            f.add(STEP + 2)
+            if !one {
+                f.add(STEP + 4)
+            }
+            f.base = f.base + 13
+            i += 1
+        }
+        f.add(END)
+    }
+
+// ------------------------------------------------------------------ drawing
+
+/// The parts of a drawing from one side, in millimetres of the paper with `z` towards the viewer: `boxes`
+/// has their triangles. And a line there: where it starts, its way, and what to go off it to look at it.
+struct View {
+    pos: Vec<bob.math.V3>,
+    boxes: bob.csg.Grid,
+    near: Vec<u32>,
+    a: bob.math.V3,
+    way: bob.math.V3,
+    off: bob.math.V3,
+}
+
+/// `v` as it is seen from the front (0), from the right (1) and from above (2).
+@inline(never)
+fn turned(v: bob.math.V3, side: u64) -> bob.math.V3 {
+    if side == 0 {
+        bob.math.v3(v.x, v.z, -v.y)
+    } else if side == 1 {
+        bob.math.v3(v.y, v.z, v.x)
+    } else {
+        v
+    }
+}
+
+/// A length on paper.
+@inline(never)
+fn paper(x: f64) -> Dot {
+    Dot { x: x, k: 100.0, point: false }
+}
+
+    /// Whether nothing is in front of the line of `w` at `t` of its way.
+    @inline(never)
+    fn Fill.seen(mut f: Fill, mut w: View, t: f64) -> bool {
+        if f.work > (1u64 << 27) {
+            return true
+        }
+        let p = w.a.add(w.way.mul(t)).add(w.off)
+        w.boxes.candidates(p, bob.math.v3(p.x, p.y, 1e3), 0.0, mut w.near)
+        f.work = f.work.saturating_add(w.near.len())
+        for t0 in w.near {
+            let side0 = t0.to_u64() * 3
+            let a = w.pos[f.start(side0)]
+            let b = w.pos[f.start(side0 + 1)]
+            let c = w.pos[f.start(side0 + 2)]
+            let n = bob.math.tri_normal(a, b, c)
+            // Not those seen from their edge.
+            if n.z.abs() > 1e-9
+                && a.sub(p).dot(n) / n.z > 0.0
+                && bob.mesh.near_tri(p, a, b, c, bob.math.v3(0.0, 0.0, n.z), 0.0)
+            {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Adds the line of `w` to `lists`: what is hidden to the first, the rest to the second. It is looked
+    /// at every half millimetre, and closer where it goes behind something.
+    @inline(never)
+    fn Fill.line(mut f: Fill, mut w: View) {
+        let n = (bob.math.v3(w.way.x, w.way.y, 0.0).len() * 2.0).ceil()
+        let from = 0.0
+        let t = 0.0
+        let now = false
+        while t <= n {
+            let see = if t < n { f.seen(mut w, (t + 0.5) / n) } else { !now }
+            if see != now {
+                let to = t / n
+                let step = 0.25 / n
+                while t > 0.0 && t < n && step > 1e-4 {
+                    let seen_now = f.seen(mut w, to)
+                    if seen_now == now {
+                        to = to + step
+                    } else {
+                        to = to - step
+                    }
+                    step = step / 2.0
+                }
+                if to > from {
+                    let p = w.a.add(w.way.mul(from))
+                    let q = w.a.add(w.way.mul(to))
+                    let li = if now { 1u64 } else { 0u64 }
+                    bob.text.put8(
+                        mut f.lists[li],
+                        "M",
+                        paper(p.x),
+                        " ",
+                        paper(-p.y),
+                        "L",
+                        paper(q.x),
+                        " ",
+                        paper(-q.y),
+                    )
+                }
+                from = to
+                now = see
+            }
+            t += 1.0
+        }
+    }
+
+    /// Adds a measure of the length `x`, `k` to a millimetre, along a line from `at`, whose `z` is its angle.
+    @inline(never)
+    fn Fill.measure(mut f: Fill, x: f64, k: f64, unit: str, at: bob.math.V3) {
+        f.at = at
+        f.fresh()
+        bob.text.put1(mut f.lists[0], paper(x * k))
+        bob.text.put1(mut f.lists[1], paper(x * k / 2.0))
+        f.label = ""
+        let dot = Dot { x: x, k: 1000.0, point: false }
+        bob.text.put3(mut f.label, dot, " ", unit.clone())
+        f.add(DRAWING + 2)
+    }
+
+    /// A drawing on paper as SVG, 120 mm for the longest side: the parts from the front, which is -y, from
+    /// the right beside it and from above over it, with hidden lines and the size over all.
+    @inline(never)
+    fn Fill.draw(mut f: Fill, unit: str) {
+        // All parts as one mesh.
+        let all = no_mesh()
+        let pp = std.mem.take(mut f.parts)
+        let pi = 0u64
+        while pi < pp.len() {
+            let pair = pp[pi]
+            f.load(pair.0, pair.1)
+            let n = all.pos.len().to_u32()
+            for p in f.sh.pos {
+                all.pos.push(p)
+            }
+            for i in f.sh.idx {
+                all.idx.push(i + n)
+            }
+            pi += 1
+        }
+        f.parts = move pp
+        f.sh = all
+        f.flats()
+        let ext = bob.mesh.extent(f.sh.pos)
+        let lo = ext.0
+        let hi = ext.1
+        let size = hi.sub(lo)
+        let k = 120.0 / bob.math.fmax(size.x, bob.math.fmax(size.y, size.z))
+        let s = size.mul(k)
+        let x = s.x + 35.0
+        let y = s.y + s.z + 35.0
+        f.fine = 100.0
+        f.at = bob.math.v3(x + s.y + 15.0, y + 15.0, 0.0)
+        f.add(DRAWING)
+        let i = 0u64
+        while i < 3 {
+            let pos: Vec<bob.math.V3> = Vec.new()
+            for p in f.sh.pos {
+                pos.push(turned(p.sub(lo).mul(k), i))
+            }
+            let boxes: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+            let three: Vec<bob.math.V3> = Vec.new()
+            let s0 = 0u64
+            while s0 < f.sh.idx.len() {
+                let bp = f.start(s0)
+                three.push(pos[bp])
+                if s0 % 3 == 2 {
+                    boxes.push(bob.mesh.extent(three))
+                    three.clear()
+                }
+                s0 += 1
+            }
+            let w = View {
+                pos: pos,
+                boxes: bob.csg.Grid.new(move boxes),
+                near: Vec.new(),
+                a: bob.math.V3.zero(),
+                way: bob.math.V3.zero(),
+                off: bob.math.V3.zero(),
+            }
+            f.fresh()
+            let s1 = 0u64
+            while s1 < f.sh.idx.len() {
+                let t = f.of(TWIN, s1)
+                if t >= s1 && f.rim(s1) {
+                    let fs = f.of(FLAT, s1)
+                    let n = turned(f.sh.nrm[fs], i)
+                    let o = if t < std.u64.MAX {
+                        let ft = f.of(FLAT, t)
+                        turned(f.sh.nrm[ft], i)
+                    } else {
+                        bob.math.V3.zero()
+                    }
+                    // The edges of the shape, and where a round side turns away.
+                    if n.dot_far(o) < 0.8 || (n.z > 1e-6) != (o.z > 1e-6) {
+                        let bs = f.start(s1)
+                        w.a = w.pos[bs]
+                        w.way = turned(f.way(s1).mul(k), i)
+                        w.off = n.add(o).add(bob.math.v3(0.0, 0.0, 1.0)).mul(0.01)
+                        f.line(mut w)
+                    }
+                }
+                s1 += 1
+            }
+            f.at = bob.math.v3(if i == 1 { x } else { 25.0 }, if i == 2 { s.y + 10.0 } else { y - 10.0 }, 0.0)
+            f.add(DRAWING + 1)
+            i += 1
+        }
+        f.measure(size.x, k, unit, bob.math.v3(25.0, y, 0.0))
+        f.measure(size.y, k, unit, bob.math.v3(x, y, 0.0))
+        f.measure(size.z, k, unit, bob.math.v3(15.0, y - 10.0, -90.0))
+        bob.text.put1(mut f.out, "</svg>\n")
+    }
+
+/// A file of kind `to`, as `cli::WRITES` has them, from 3 on.
+@inline(never)
+pub fn write(to: u64, move parts: Vec<(str, bob.mesh.Mesh)>, unit: str) -> Result<Vec<u8>, str> {
+    if to == 3 && parts.is_empty() {
+        return .Err(bob.text.fail_text("3MF: no parts to write"))
+    }
+    let why: str = ""
+    let kind: str = if to == 3 {
+        "3MF"
+    } else if to == 4 || to == 5 {
+        "STEP"
+    } else if to == 8 {
+        "AMF"
+    } else {
+        ""
+    }
+    if !kind.is_empty() {
+        for pair in parts {
+            let name = pair.0
+            let m = pair.1
+            if why.is_empty() {
+                bob.export.solid(kind, name, m, mut why)
+            }
+        }
+    }
+    if !why.is_empty() {
+        return .Err(why)
+    }
+    let all_empty = if to == 14 {
+        let e = true
+        for pair in parts {
+            if !pair.1.faces.is_empty() {
+                e = false
+            }
+        }
+        e
+    } else {
+        false
+    }
+    let f = Fill.new(move parts, to)
+    // PLY and OFF have the numbers as they are, 3MF, STEP and AMF millimetres, the others metres.
+    let mm = bob.export.unit_mm(unit)
+    if !kind.is_empty() {
+        f.kind = 2
+        f.size = mm
+    } else if to > 7 && to < 14 {
+        f.kind = 1
+        f.size = mm / 1000.0
+    }
+    if to == 14 && all_empty {
+        return .Err(bob.text.fail_text("nothing to draw"))
+    }
+    if to == 13 {
+        bob.text.put1(mut f.out, "model.usda\u{1}")
+    }
+    if to == 4 || to == 5 {
+        f.step()
+    } else if to == 14 {
+        f.draw(unit)
+    } else {
+        let pat = if to == 3 { MF3 } else { PLY + std.num.min(to, 12) - 6 }
+        f.add(pat)
+    }
+    let out = std.mem.take(mut f.out)
+    let work = f.work
+    if std.num.max(out.len(), work.saturating_mul(8)) > (1u64 << 30) {
+        return .Err(bob.text.fail_text("too large for this format"))
+    }
+    // 3MF and USDZ are zip archives.
+    if to == 3 || to == 13 {
+        .Ok(bob.export.zip(out, to == 3))
+    } else {
+        .Ok(std.bytes.of_str(out))
+    }
+}

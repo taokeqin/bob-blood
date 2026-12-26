@@ -1,0 +1,4445 @@
+// Constructive solid geometry on polygon meshes with BSP trees, followed by
+// vertex welding and T-junction repair so results are watertight manifolds.
+
+namespace bob.csg
+
+
+const EPS: f64 = 1e-7
+
+struct Poly {
+    v: Vec<bob.math.V3>,
+    n: bob.math.V3,
+    w: f64,
+    /// Index of the source polygon this fragment came from.
+    id: u32,
+    /// What split_local found the fragment to lie on: ON_NONE, ON_SAME or ON_OPP. It sits in
+    /// the padding after `id`, so a tagged polygon is no larger than a plain one.
+    tag: u8,
+}
+
+
+fn Poly.from_pts(move v: Vec<bob.math.V3>) -> Option<Poly> {
+    // Newell normal for robustness.
+    let n = bob.math.V3.zero()
+    let k = v.len()
+    let i = 0u64
+    while i < k {
+        let a = v[i];
+        let b = v[(i + 1) % k];
+        n.x += (a.y - b.y) * (a.z + b.z)
+        n.y += (a.z - b.z) * (a.x + b.x)
+        n.z += (a.x - b.x) * (a.y + b.y)
+        i += 1
+    }
+    if n.len() < 1e-20 {
+        return .None
+    }
+    let n = n.norm_in()
+    .Some(Poly { w: n.dot(middle(v)), n, v, id: std.u32.MAX, tag: 0 })
+}
+
+fn Poly.flip(mut p: Poly) {
+    p.v.reverse()
+    p.n = p.n.neg()
+    p.w = -p.w
+}
+@derive(Copy)
+struct Plane {
+    n: bob.math.V3,
+    w: f64,
+}
+
+const COPLANAR: u8 = 0;
+const FRONT: u8 = 1;
+const BACK: u8 = 2;
+const SPANNING: u8 = 3;
+
+/// The mean of the points.
+@inline(never)
+fn middle(v: Vec<bob.math.V3>) -> bob.math.V3 {
+    let c = bob.math.V3.zero()
+    for p in v {
+        c = c.add(p)
+    }
+    c.mul(1.0 / v.len().to_f64())
+}
+
+/// Splits `p` by the plane, pushing pieces into the four lists.
+fn split(
+    pl: Plane,
+    move p: Poly,
+    mut cof: Vec<Poly>,
+    mut cob: Vec<Poly>,
+    mut front: Vec<Poly>,
+    mut back: Vec<Poly>,
+    eps: f64,
+) {
+    let ptype = 0u8
+    let k = p.v.len()
+    let types: Vec<u8> = bob.math.room(k)
+    let i = 0u64
+    while i < k {
+        let t = pl.n.dot(p.v[i]) - pl.w
+        let ty = if t < -eps {
+            BACK
+        } else if t > eps {
+            FRONT
+        } else {
+            COPLANAR
+        }
+        ptype |= ty
+        types.push(ty)
+        i += 1
+    }
+    if ptype == COPLANAR {
+        if pl.n.dot(p.n) > 0.0 {
+            cof.push(p)
+        } else {
+            cob.push(p)
+        }
+    } else if ptype == FRONT {
+        front.push(p)
+    } else if ptype == BACK {
+        back.push(p)
+    } else {
+        let f: Vec<bob.math.V3> = Vec.new()
+        let b: Vec<bob.math.V3> = Vec.new()
+        let i = 0u64
+        while i < k {
+            let j = (i + 1) % k
+            let ti = (types[i])
+            let tj = (types[j])
+            let vi = p.v[i];
+            let vj = p.v[j];
+            if ti != BACK {
+                f.push(vi)
+            }
+            if ti != FRONT {
+                b.push(vi)
+            }
+            if (ti | tj) == SPANNING {
+                let t = (pl.w - pl.n.dot(vi)) / pl.n.dot(vj.sub(vi))
+                let v = vi.lerp(vj, t)
+                f.push(v)
+                b.push(v)
+            }
+            i += 1
+        }
+        if f.len() >= 3 {
+            front.push(Poly { v: f, n: p.n, w: p.w, id: p.id, tag: p.tag })
+        }
+        if b.len() >= 3 {
+            back.push(Poly { v: b, n: p.n, w: p.w, id: p.id, tag: p.tag })
+        }
+    }
+}
+struct Node {
+    plane: Option<Plane>,
+    /// The nodes in front and behind; 0 = none (index 0 is never a child).
+    sides: [u64; 2],
+    polys: Vec<Poly>,
+    /// The box of all polygons here and below; without end until compute_boxes().
+    bx: (bob.math.V3, bob.math.V3),
+}
+struct Bsp {
+    nodes: Vec<Node>,
+}
+
+fn Bsp.new(move polys: Vec<Poly>) -> Bsp {
+    let b = Bsp { nodes: Vec.new() }
+    b.new_node()
+    b.build(0, polys)
+    b.compute_boxes()
+    b
+}
+
+@inline(never)
+fn Bsp.compute_boxes(mut bsp: Bsp) {
+    // Children always have larger indices than their parent.
+    let i = bsp.nodes.len()
+    while i > 0 {
+        i -= 1
+        let lo = bob.math.V3.splat(1e300)
+        let hi = bob.math.V3.splat(-1e300)
+        for p in bsp.nodes[i].polys {
+            let bx = poly_box(p)
+            lo = lo.min(bx.0)
+            hi = hi.max(bx.1)
+        }
+        for k in bsp.nodes[i].sides {
+            if k != 0 {
+                let bx = bsp.nodes[k].bx
+                lo = lo.min(bx.0)
+                hi = hi.max(bx.1)
+            }
+        }
+        bsp.nodes[i].bx = (lo, hi)
+    }
+}
+
+/// Whether point p is outside the solid, walking down from node id.
+fn Bsp.point_outside(bsp: Bsp, id: u64, p: bob.math.V3) -> bool {
+    let cur = id
+    loop {
+        let node = bsp.nodes[cur]
+        let pl = match node.plane {
+            .Some(pl) => pl,
+            .None => return true,
+        }
+        let front = pl.n.dot(p) - pl.w >= 0.0
+        cur = if front { node.sides[0] } else { node.sides[1] }
+        if cur == 0 {
+            return front
+        }
+    }
+}
+
+@inline(never)
+fn Bsp.new_node(mut bsp: Bsp) -> u64 {
+    bsp.nodes.push(Node { plane: .None, sides: [0u64; 2], polys: Vec.new(), bx: (bob.math.V3.splat(-1e300), bob.math.V3.splat(1e300)) })
+    bsp.nodes.len() - 1
+}
+
+/// Gives `polys` as work to the node in front of node id or behind it, made if there is none.
+fn Bsp.grow(mut bsp: Bsp, id: u64, front: bool, move polys: Vec<Poly>, mut work: Vec<(u64, Vec<Poly>)>) {
+    if polys.is_empty() {
+        return
+    }
+    let k = if front { 0u64 } else { 1u64 }
+    let side = bsp.nodes[id].sides[k]
+    let side = if side == 0 {
+        let n = bsp.new_node()
+        bsp.nodes[id].sides[k] = n
+        n
+    } else {
+        side
+    }
+    work.push((side, polys))
+}
+
+fn Bsp.build(mut bsp: Bsp, root: u64, move polys: Vec<Poly>) {
+    // Iterative to keep the stack flat.
+    // Splitting near-coplanar polygons can go on making slivers; past this many nodes the
+    // rest stay where they are, and the result is open rather than never finished.
+    let cap = polys.len().saturating_mul(64).saturating_add(100_000)
+    let work: Vec<(u64, Vec<Poly>)> = [(root, polys)]
+    while work.try_pop() is .Some(item) {
+        let (id, ps) = item
+        if ps.is_empty() {
+            continue
+        }
+        if bsp.nodes.len() > cap {
+            pour(ps, mut bsp.nodes[id].polys)
+            continue
+        }
+        if bsp.nodes[id].plane is .None {
+            // The polygon that gives the node its plane lies on it, even when
+            // it is degenerate and split would not say so: every step makes
+            // progress.
+            let last = ps.len() - 1
+            let p0 = ps[0].clone()
+            let last_p = ps[last].clone()
+            ps[0] = last_p
+            ps.truncate(last)
+            bsp.nodes[id].plane = .Some(Plane { n: p0.n, w: p0.w })
+            bsp.nodes[id].polys.push(p0)
+        }
+        let cof: Vec<Poly> = Vec.new()
+        let cob: Vec<Poly> = Vec.new()
+        let fr: Vec<Poly> = Vec.new()
+        let bk: Vec<Poly> = Vec.new()
+        {
+            let .Some(pl) = bsp.nodes[id].plane else { continue }
+            for p in move ps {
+                split(pl, p, mut cof, mut cob, mut fr, mut bk, EPS)
+            }
+        }
+        pour(cof, mut bsp.nodes[id].polys)
+        pour(cob, mut bsp.nodes[id].polys)
+        bsp.grow(id, true, fr, mut work)
+        bsp.grow(id, false, bk, mut work)
+    }
+}
+
+@inline(never)
+fn Bsp.invert(mut bsp: Bsp) {
+    // Boxes are unchanged by inversion.
+    for node in mut bsp.nodes {
+        for p in mut node.polys {
+            p.flip()
+        }
+        if node.plane is .Some(pl) {
+            node.plane = .Some(Plane { n: pl.n.neg(), w: -pl.w })
+        }
+        node.sides = [node.sides[1], node.sides[0]]
+    }
+}
+
+/// Removes the parts of `polys` that are inside this tree's solid.
+fn Bsp.clip_polys(bsp: Bsp, id: u64, move polys: Vec<Poly>) -> Vec<Poly> {
+    let out = Vec.new()
+    let work: Vec<(u64, Vec<Poly>)> = [(id, polys)]
+    while work.try_pop() is .Some(item) {
+        let (nid, ps) = item
+        let node = bsp.nodes[nid]
+        let pl = match node.plane {
+            .Some(p) => Plane { n: p.n, w: p.w },
+            .None => {
+                pour(ps, mut out)
+                continue
+            }
+        }
+        let fr: Vec<Poly> = Vec.new()
+        let bk: Vec<Poly> = Vec.new()
+        let cof: Vec<Poly> = Vec.new()
+        let cob: Vec<Poly> = Vec.new()
+        let (blo, bhi) = bsp.nodes[nid].bx
+        let pad = 1e-6 * (1.0 + bhi.sub(blo).len().min(1e6))
+        for p in move ps {
+            // A polygon away from every surface in this subtree is wholly
+            // inside or outside it: classify it by one point.
+            let (plo, phi) = poly_box(p)
+            if !boxes_overlap(plo, phi, blo, bhi, pad) {
+                if bsp.point_outside(nid, middle(p.v)) {
+                    out.push(p)
+                }
+                continue
+            }
+            split(pl, p, mut cof, mut cob, mut fr, mut bk, EPS)
+        }
+        pour(cof, mut fr)
+        pour(cob, mut bk)
+        if node.sides[0] != 0 {
+            work.push((node.sides[0], fr))
+        } else {
+            pour(fr, mut out)
+        }
+        if node.sides[1] != 0 {
+            work.push((node.sides[1], bk))
+        }
+    }
+    out
+}
+
+fn Bsp.all(bsp: Bsp) -> Vec<Poly> {
+    let out: Vec<Poly> = Vec.new()
+    for n in bsp.nodes {
+        for p in n.polys {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Convex polygons of a mesh, each with the index of its face.
+///
+/// The corners of a warped quad, as in the wall of a loft, are in no one plane: cut in the plane between
+/// them it does not meet the faces beside it. So it goes as the two triangles it is drawn as, tagged HALF
+/// for from_polys to join again.
+@inline(never)
+fn to_polys(m: bob.mesh.Mesh) -> Vec<(Poly, u64)> {
+    let out: Vec<(Poly, u64)> = Vec.new()
+    let single = bob.mesh.Mesh.new()
+    let ws = bob.mesh.splits(m)
+    let fi = 0u64
+    while fi < m.faces.len() {
+        let f = m.faces[fi]
+        let w = ws[fi]
+        if w == 1 || w == 2 {
+            let halves = bob.mesh.quad_halves(f, w)
+            let t0 = halves.0
+            let t1 = halves.1
+            let v0 = corners_of(m.verts, t0)
+            if Poly.from_pts(v0) is .Some(p) {
+                p.tag = HALF
+                out.push((p, fi))
+            }
+            let v1 = corners_of(m.verts, t1)
+            if Poly.from_pts(v1) is .Some(p) {
+                p.tag = HALF
+                out.push((p, fi))
+            }
+        } else if f.len() > 3 && !bob.mesh.face_is_convex(m, f) {
+            // BSP splitting assumes convex polygons.
+            single.verts.clear()
+            let _ = std.mem.take(mut single.faces)
+            for i in f {
+                single.verts.push(m.verts[i.to_u64()])
+            }
+            let idx: Vec<u32> = Vec.new()
+            let i = 0u64
+            while i < f.len() {
+                idx.push(i.to_u32())
+                i += 1
+            }
+            single.faces.push(idx)
+            let pair = single.tri_mesh()
+            let vs = pair.0
+            let ts = pair.1
+            for t in ts {
+                let v = corners_of(vs, t)
+                if Poly.from_pts(move v) is .Some(p) {
+                    out.push((p, fi))
+                }
+            }
+        } else {
+            let v: Vec<bob.math.V3> = bob.math.room(f.len())
+            for i in f {
+                v.push(m.verts[i.to_u64()])
+            }
+            if Poly.from_pts(move v) is .Some(p) {
+                out.push((p, fi))
+            }
+        }
+        fi += 1
+    }
+    out
+}
+
+/// The corners of triangle `t` in a list of their own.
+@inline(never)
+fn corners_of(vs: Vec<bob.math.V3>, t: [u32; 3]) -> Vec<bob.math.V3> {
+    [vs[t[0].to_u64()], vs[t[1].to_u64()], vs[t[2].to_u64()]].to_vec()
+}
+
+/// Mesh `m`, whose triangles are `tris`, cut by the planes that make `n` (rounded up) equal layers of
+/// the box from `lo` on with the size `sz` across x, y and z. Its faces are triangles then. If a face is
+/// warped or too small to have a direction, each triangle is cut into `pieces` x `pieces` instead.
+@inline(never)
+pub fn cut_cells(m: bob.mesh.Mesh, tris: (Vec<bob.math.V3>, Vec<[u32; 3]>), pieces: u64, lo: bob.math.V3, sz: bob.math.V3, n: bob.math.V3) -> bob.mesh.Mesh {
+    let eps = 1e-9 * (lo.len() + sz.len() + 1.0)
+    let all: Vec<Poly> = Vec.new()
+    // The triangles of the faces that are not in `all`, and more for each warped face.
+    let left = 0u64
+    if pieces > 1 {
+        for f in m.faces {
+            left = left + (f.len() - 2) + bob.mesh.warped_quad(m, f)
+        }
+        let ps = to_polys(m)
+        while ps.try_pop() is .Some(item) {
+            let p = item.0
+            left = left + 2 - p.v.len()
+            all.push(p)
+        }
+    }
+    if all.is_empty() || left != 0 {
+        return bob.ops.deform_grid(m, tris.0, tris.1, pieces, eps)
+    }
+    // How many layers there are to a length of 1.
+    let per = bob.math.v3(n.x.ceil() / sz.x, n.y.ceil() / sz.y, n.z.ceil() / sz.z)
+    let a = 0u64
+    while a < 3 {
+        let dir = bob.ops.put(bob.math.V3.zero(), a, 1.0)
+        let from = dir.dot(lo)
+        let thick = 1.0 / dir.dot(per)
+        let done: Vec<Poly> = Vec.new()
+        let rest: Vec<Poly> = Vec.new()
+        while all.try_pop() is .Some(p) {
+            let bx = poly_box(p)
+            let low = bx.0
+            let top = bx.1
+            // Only by the planes that go through it.
+            let k = ((dir.dot(low) - from) / thick).to_u64()
+            rest.push(p)
+            loop {
+                k += 1
+                let w = from + thick * k.to_f64()
+                if !(w < dir.dot(top) - eps) {
+                    break
+                }
+                if rest.try_pop() is .Some(p2) {
+                    cut(Plane { n: dir, w }, p2, mut rest, mut done, eps)
+                }
+            }
+            if rest.try_pop() is .Some(pp) {
+                done.push(pp)
+            }
+        }
+        pour(done, mut all)
+        a += 1
+    }
+    for p in mut all {
+        // Those with four corners are halved one way and the other in turn, like the squares of a chessboard:
+        // what one is too full by after the bend the next is too flat by.
+        let at = middle(p.v).sub(lo)
+        let sum = ((at.x * per.x).floor() + (at.y * per.y).floor() + (at.z * per.z).floor()) * 0.5
+        if sum.floor() != sum {
+            // Each corner a place back.
+            let i = 1u64
+            while i < p.v.len() {
+                p.v.swap(i - 1, i)
+                i += 1
+            }
+        }
+    }
+    let t = from_polys(all, m.mat, m.smooth, eps, Vec.new()).tri_mesh()
+    let o = m.clone()
+    o.verts = t.0
+    let _ = std.mem.take(mut o.faces)
+    for tri in t.1 {
+        o.tri(tri[0], tri[1], tri[2])
+    }
+    o
+}
+
+/// Welded at 1e-7 of `d`, or of its own size if `d` is 0. The corners start with `seed`,
+/// which keep their places, as a weld keeps the first of close corners. Two HALF triangles that
+/// the cut left whole, and that no corner was put in, are the quad they were made from again.
+fn from_polys(move polys: Vec<Poly>, mat: Box<bob.mesh.Material>, smooth: f64, eps: f64, move seed: Vec<bob.math.V3>) -> bob.mesh.Mesh {
+    let m = bob.mesh.Mesh.new()
+    m.verts = seed
+    m.mat = mat.clone()
+    m.smooth = smooth
+    // The halves go first: what follows keeps the faces in order.
+    let rest: Vec<Vec<u32>> = bob.math.room(polys.len())
+    for p in move polys {
+        let half = p.tag == HALF
+        let f: Vec<u32> = bob.math.room(p.v.len())
+        for v in p.v {
+            f.push(m.add_vert(v))
+        }
+        if half { m.faces.push(f) } else { rest.push(f) }
+    }
+    let halves = m.faces.len()
+    for f in move rest {
+        m.faces.push(f)
+    }
+    if eps > 0.0 && eps.is_finite() {
+        bob.mesh.weld(mut m, eps)
+    } else {
+        cleanup(mut m)
+    }
+    if halves > 1 {
+        join_halves(mut m, halves)
+    }
+    m
+}
+
+/// Joins each two of the first `n` faces, one after the other, that are the triangles tri_mesh makes of
+/// one warped quad.
+fn join_halves(mut m: bob.mesh.Mesh, n: u64) {
+    let faces = std.mem.take(mut m.faces)
+    let out: Vec<Vec<u32>> = bob.math.room(faces.len())
+    let i = 0u64
+    for f in move faces {
+        i += 1
+        if i <= n && f.len() == 3 && out.len() > 0 {
+            let qi = out.len() - 1
+            // Turned over, the second half has its third corner first.
+            let d = if out[qi].len() != 3 { 3u64 } else if out[qi][0] == f[0] && out[qi][2] == f[1] { 2u64 } else if out[qi][0] == f[1] && out[qi][2] == f[2] { 0u64 } else { 3u64 }
+            if d < 3 {
+                out[qi].push(f[d])
+                if bob.mesh.warped_quad(m, out[qi]) == 1 {
+                    continue
+                }
+                out[qi].truncate(3)
+            }
+        }
+        out.push(f)
+    }
+    m.faces = out
+}
+
+@derive(Copy, Eq)
+pub enum Op {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+fn bbox_overlap(a: bob.mesh.Mesh, b: bob.mesh.Mesh) -> bool {
+    let (alo, ahi) = a.bbox()
+    let (blo, bhi) = b.bbox()
+    !(ahi.x < blo.x - EPS
+        || bhi.x < alo.x - EPS
+        || ahi.y < blo.y - EPS
+        || bhi.y < alo.y - EPS
+        || ahi.z < blo.z - EPS
+        || bhi.z < alo.z - EPS)
+}
+
+@inline(never)
+fn poly_area(p: Poly) -> f64 {
+    let s = bob.math.V3.zero()
+    let k = p.v.len()
+    let i = 1u64
+    while (i + (1)) < k {
+        s = s.add((p.v[i]).sub((p.v[0])).cross((p.v[(i + (1))]).sub((p.v[0]))))
+        i = (i + 1)
+    }
+    s.len() * 0.5
+}
+
+@inline(never)
+fn poly_box(p: Poly) -> (bob.math.V3, bob.math.V3) {
+    let lo = bob.math.V3.splat(1e300)
+    let hi = bob.math.V3.splat(-1e300)
+    for v in p.v {
+        lo = lo.min(v)
+        hi = hi.max(v)
+    }
+    (lo, hi)
+}
+
+@inline(never)
+pub fn tri_box(a: bob.math.V3, b: bob.math.V3, c: bob.math.V3) -> (bob.math.V3, bob.math.V3) {
+    (a.min(b).min(c), a.max(b).max(c))
+}
+
+@inline
+pub fn boxes_overlap(alo: bob.math.V3, ahi: bob.math.V3, blo: bob.math.V3, bhi: bob.math.V3, pad: f64) -> bool {
+    !(ahi.x < blo.x - pad || bhi.x < alo.x - pad || ahi.y < blo.y - pad || bhi.y < alo.y - pad || ahi.z < blo.z - pad || bhi.z < alo.z - pad)
+}
+
+// A range of grid cells, both ends included (Cells alias inlined: Blood aliases need a rule).
+
+/// The items of each of `nn` cells of a grid `n` by `m` cells wide, as one list: those of cell c are
+/// idx[start[c]..start[c + 1]], in order. `r` holds the cells each item covers.
+@inline(never)
+fn buckets(nm: (u64, u64), nn: u64, r: Vec<((u64, u64, u64), (u64, u64, u64))>) -> (Vec<u64>, Vec<u32>) {
+    let n = nm.0
+    let m = nm.1
+    let start: Vec<u64> = bob.math.filled(nn + 1, 0u64)
+    let idx: Vec<u32> = Vec.new()
+    // Two passes: count each cell's items, then place them.
+    let pass = 0u64
+    while pass < 2 {
+        let i = 0u64
+        while i < r.len() {
+            let ((x0, y0, z0), (x1, y1, z1)) = r[i]
+            let z = z0
+            while z <= z1 {
+                let y = y0
+                while y <= y1 {
+                    let row = ((z * m) + y) * n
+                    let x = x0
+                    while x <= x1 {
+                        let c = row + x
+                        if pass == 0 {
+                            start[c + 1] = start[c + 1] + 1
+                        } else {
+                            let at = start[c]
+                            idx[at] = i.to_u32()
+                            start[c] = at + 1
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+                z += 1
+            }
+            i += 1
+        }
+        if pass == 0 {
+            let c = 0u64
+            while c < nn {
+                start[c + 1] = start[c + 1] + start[c]
+                c += 1
+            }
+            idx = bob.math.filled32(start[nn], 0u32)
+        } else {
+            // Each start moved to its cell's end; shift back.
+            let c = nn
+            while c > 0 {
+                start[c] = start[c - 1]
+                c -= 1
+            }
+            start[0] = 0
+        }
+        pass += 1
+    }
+    (start, idx)
+}
+
+/// Uniform grid over polygon boxes, for overlap queries.
+pub struct Grid {
+    lo: bob.math.V3,
+    pub size: bob.math.V3,
+    /// Cells along x, y and z.
+    n: (u64, u64, u64),
+    /// Boxes that meet cell c: idx[start[c]..start[c + 1]].
+    start: Vec<u64>,
+    idx: Vec<u32>,
+    pub boxes: Vec<(bob.math.V3, bob.math.V3)>,
+    /// The last query that looked at each box, and that query's number.
+    seen: Vec<u32>,
+    turn: u32,
+}
+
+pub fn Grid.new(move boxes: Vec<(bob.math.V3, bob.math.V3)>) -> Grid {
+    let lo = bob.math.V3.splat(1e300)
+    let hi = bob.math.V3.splat(-1e300)
+    for (a, b) in boxes {
+        lo = lo.min(a)
+        hi = hi.max(b)
+    }
+    let count = boxes.len()
+    let size = hi.sub(lo).max(bob.math.V3.splat(1e-9))
+    // The longest side of the cells is halved until there is a cell for each box, so a flat
+    // part gets no layers of cells across its thickness.
+    let n = (1u64, 1u64, 1u64)
+    let c = size
+    while n.0 * n.1 * n.2 < std.num.min(count, 65536u64) {
+        if c.x >= c.y && c.x >= c.z {
+            n.0 = n.0 * 2
+            c.x = c.x * 0.5
+        } else if c.y >= c.z {
+            n.1 = n.1 * 2
+            c.y = c.y * 0.5
+        } else {
+            n.2 = n.2 * 2
+            c.z = c.z * 0.5
+        }
+    }
+    let g = Grid { lo, size, n, start: Vec.new(), idx: Vec.new(), boxes, seen: bob.math.filled32(count, 0u32), turn: 0u32 }
+    let r: Vec<((u64, u64, u64), (u64, u64, u64))> = bob.math.room(count)
+    for (a, b) in g.boxes {
+        r.push((g.coord(a), g.coord(b)))
+    }
+    let (start, idx) = buckets((n.0, n.1), n.0 * n.1 * n.2, r)
+    g.start = start
+    g.idx = idx
+    g
+}
+
+fn Grid.coord(g: Grid, p: bob.math.V3) -> (u64, u64, u64) {
+    let n = g.n
+    let c = g.size
+    (cell_of(p.x, g.lo.x, c.x / n.0.to_f64(), n.0), cell_of(p.y, g.lo.y, c.y / n.1.to_f64(), n.1), cell_of(p.z, g.lo.z, c.z / n.2.to_f64(), n.2))
+}
+
+/// Whether the edge from u to v passes through triangle t, by more than eps on both sides.
+@inline(never)
+fn pierces(u: bob.math.V3, v: bob.math.V3, t: (bob.math.V3, bob.math.V3, bob.math.V3), eps: f64) -> bool {
+    let p = t.0
+    let q = t.1
+    let r = t.2
+    let n = bob.math.tri_normal(p, q, r)
+    let l = n.len()
+    let n = n.mul(1.0 / l)
+    let d = u.sub(p).dot(n)
+    let f = v.sub(p).dot(n)
+    if !(bob.math.fmin(d, f) < -eps && bob.math.fmax(d, f) > eps) {
+        return false
+    }
+    let x = u.lerp(v, d / (d - f))
+    // Nothing crosses a triangle without an area.
+    l > eps * (q.sub(p).len() + r.sub(p).len())
+        && pierce_side(p, q, x, n, eps) && pierce_side(q, r, x, n, eps) && pierce_side(r, p, x, n, eps)
+}
+
+/// Which side of an edge x is on, in units of length.
+@inline(never)
+fn pierce_side(a: bob.math.V3, b: bob.math.V3, x: bob.math.V3, n: bob.math.V3, eps: f64) -> bool {
+    bob.math.tri_normal(a, b, x).dot(n) > -eps * b.sub(a).len()
+}
+
+/// The normal of a triangle as pierces() has it: not a number without an area.
+pub fn unit_normal(t: (bob.math.V3, bob.math.V3, bob.math.V3)) -> bob.math.V3 {
+    let n = bob.math.tri_normal(t.0, t.1, t.2)
+    n.mul(1.0 / n.len())
+}
+
+/// Whether triangle a has corners on both sides of the plane through p, by more than eps.
+@inline(never)
+pub fn parts(a: (bob.math.V3, bob.math.V3, bob.math.V3), p: bob.math.V3, n: bob.math.V3, eps: f64) -> bool {
+    let x = a.0.sub(p).dot(n)
+    let y = a.1.sub(p).dot(n)
+    let z = a.2.sub(p).dot(n)
+    bob.math.fmin(x, bob.math.fmin(y, z)) < -eps && bob.math.fmax(x, bob.math.fmax(y, z)) > eps
+}
+
+/// Whether an edge of triangle a passes through triangle b.
+@inline(never)
+pub fn enters(a: (bob.math.V3, bob.math.V3, bob.math.V3), b: (bob.math.V3, bob.math.V3, bob.math.V3), eps: f64) -> bool {
+    pierces(a.0, a.1, b, eps) || pierces(a.1, a.2, b, eps) || pierces(a.2, a.0, b, eps)
+}
+
+/// The triangles that pass through one another.
+pub fn crossings(ts: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)>, eps: f64) -> Vec<u64> {
+    let keys: Vec<u64> = bob.math.room(ts.len())
+    let boxes: Vec<(bob.math.V3, bob.math.V3)> = bob.math.room(ts.len())
+    for (a, b, c) in ts {
+        let lo = a.min(b).min(c)
+        keys.push(bob.math.fkey(lo.x))
+        boxes.push((lo, a.max(b).max(c)))
+    }
+    let ord = bob.math.sort_order(keys)
+    let out: Vec<u64> = Vec.new()
+    let a = 0u64
+    while a < ord.len() {
+        let i = ord[a]
+        let (l, h) = boxes[i]
+        a += 1
+        let b = a
+        while b < ord.len() {
+            let j = ord[b]
+            let (k, g) = boxes[j]
+            if k.x > h.x {
+                break
+            }
+            if boxes_overlap(l, h, k, g, 0.0) && (enters(ts[i], ts[j], eps) || enters(ts[j], ts[i], eps)) {
+                out.push(i)
+                out.push(j)
+            }
+            b += 1
+        }
+    }
+    out
+}
+
+pub fn tri_list(m: bob.mesh.Mesh) -> Vec<(bob.math.V3, bob.math.V3, bob.math.V3)> {
+    tris_in(m, bob.math.V3.zero(), bob.math.V3.zero(), 1e300)
+}
+
+/// tris_near of a mesh.
+@inline(never)
+pub fn tris_in(m: bob.mesh.Mesh, lo: bob.math.V3, hi: bob.math.V3, pad: f64) -> Vec<(bob.math.V3, bob.math.V3, bob.math.V3)> {
+    let t = m.tri_mesh()
+    tris_near(t, lo, hi, pad)
+}
+
+/// Those of a tri_mesh's triangles whose boxes are within `pad` of the box lo..hi.
+@inline(never)
+pub fn tris_near(tris: (Vec<bob.math.V3>, Vec<[u32; 3]>), lo: bob.math.V3, hi: bob.math.V3, pad: f64) -> Vec<(bob.math.V3, bob.math.V3, bob.math.V3)> {
+    let vs = tris.0
+    let ts = tris.1
+    let all = pad >= 1e300
+    let out: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)> = Vec.new()
+    for t in ts {
+        let a = vs[t[0].to_u64()]
+        let b = vs[t[1].to_u64()]
+        let c = vs[t[2].to_u64()]
+        if all || boxes_overlap(a.min(b).min(c), a.max(b).max(c), lo, hi, pad) {
+            out.push((a, b, c))
+        }
+    }
+    out
+}
+
+/// A transverse crossing of a mesh edge with a triangle. Shared
+/// endpoints and coplanar edges are not transverse crossings.
+@inline(never)
+pub fn pierced(m: bob.mesh.Mesh) -> bool {
+    let tris = tri_list(m)
+    let boxes: Vec<(bob.math.V3, bob.math.V3)> = bob.math.room(tris.len())
+    for (a, b, c) in tris {
+        boxes.push(tri_box(a, b, c))
+    }
+    let grid = Grid.new(move boxes)
+    let near: Vec<u32> = Vec.new()
+    let hit = false
+    for (a, b, c) in tris {
+        if hit { break }
+        for pq in [(a, b), (b, c), (c, a)] {
+            let p = pq.0
+            let q = pq.1
+            let d = q.sub(p)
+            grid.query(p.min(q), p.max(q), 0.0, mut near)
+            for id in near {
+                let tri = tris[id.to_u64()]
+                let x = tri.0
+                let y = tri.1
+                let z = tri.2
+                let n = bob.math.tri_normal(x, y, z)
+                let denom = d.dot(n)
+                if denom.abs() <= 1e-10 * d.len() * n.len() { continue }
+                let t = x.sub(p).dot(n) / denom
+                if t > 1e-9 && t < 1.0 - 1e-9 && bob.mesh.near_tri(p.add(d.mul(t)), x, y, z, n, 0.0) {
+                    hit = true
+                    break
+                }
+            }
+        }
+    }
+    hit
+}
+
+/// The outside of a closed surface that passes through itself: its faces are cut where they cross,
+/// and only the pieces stay that have the solid behind them and none in front. What the surface
+/// runs around inside out, as where two offset walls have passed each other, is not solid.
+/// One face stays where two lie on each other.
+@inline(never)
+pub fn untangle(m: bob.mesh.Mesh) -> bob.mesh.Mesh {
+    let (lo, hi) = m.bbox()
+    // The tolerances of local_polys.
+    let size = bob.math.fmax(hi.sub(lo).len(), 1e-12)
+    let eps = 1e-9 * size
+    let seps = EPS * bob.math.fmin(1.0, size)
+    // Faces that the offset left warped have no one plane to be cut in, but their triangles do.
+    let t = tri_copy(m)
+    let both_res = both(t, bob.mesh.Mesh.new())
+    let ps = both_res.0
+    let boxes = both_res.2
+    let grid = Grid.new(boxes.clone())
+    let ray = RayGrid.new(t, lo, hi)
+    let out: Vec<Poly> = Vec.new()
+    let near: Vec<u32> = Vec.new()
+    let i = 0u64
+    while i < ps.len() {
+        let p = ps[i].0
+        let b = boxes[i]
+        grid.query(b.0, b.1, eps, mut near)
+        let crossing: Vec<u64> = Vec.new()
+        for j in near {
+            let jj = j.to_u64()
+            if jj != i && may_cross(p, b, ps[jj].0, boxes[jj], eps) {
+                crossing.push(jj)
+            }
+        }
+        let parts = split_local(p.clone(), crossing, ps, eps, seps)
+        for f in parts {
+            let c = centroid(f)
+            let d = f.n.mul(eps * 10.0)
+            let keep0 = ray.wound(c.sub(d)) && !ray.wound(c.add(d))
+            let keep = keep0
+            for j in near {
+                let jj = j.to_u64()
+                let q = ps[jj].0
+                if jj < i && (q.n.dot(c) - q.w).abs() < eps && pt_in_convex(c, q.v, q.n, 0.0) {
+                    keep = false
+                }
+            }
+            if keep {
+                out.push(f.clone())
+            }
+        }
+        i += 1
+    }
+    let merged = merge_fragments(out, mut ps, true)
+    from_polys(merged, m.mat, m.smooth, 0.0, Vec.new())
+}
+
+/// Splits the polygons of `m` into those near the other solid (candidates
+/// for exact clipping) and those whole inside or outside it.
+/// Returns (all polys, candidate flags, inside flags).
+fn classify(m: bob.mesh.Mesh, polys: [(Poly, u64)], mut other_grid: Grid, ray: RayGrid, pad: f64) -> (Vec<bool>, Vec<bool>) {
+    let n = polys.len()
+    let cand: Vec<bool> = bob.math.filled(n, false)
+    let face_cand: Vec<bool> = bob.math.filled(m.faces.len(), false)
+    let near: Vec<u32> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let (lo, hi) = poly_box(polys[i].0)
+        other_grid.candidates(lo, hi, pad, mut near)
+        if !near.is_empty() {
+            cand[i] = true
+            face_cand[polys[i].1] = true
+        }
+        i += 1
+    }
+    // Components of non-candidate faces share one inside/outside answer.
+    let nv = m.verts.len()
+    let parent: Vec<u32> = bob.math.iota32(nv.to_u32())
+    let fi = 0u64
+    while fi < m.faces.len() {
+        if !face_cand[fi] {
+            let f = m.faces[fi]
+            let vi = 1u64
+            while vi < f.len() {
+                bob.mesh.fuse(mut parent, f[vi].to_u64(), f[0].to_u64())
+                vi += 1
+            }
+        }
+        fi += 1
+    }
+    let comp_state: Vec<u8> = bob.math.filled(nv, 0u8) // 0 unknown, 1 inside, 2 outside
+    let ins: Vec<bool> = bob.math.filled(n, false)
+    let i = 0u64
+    while i < n {
+        if !cand[i] {
+            let f = m.faces[polys[i].1]
+            let r = bob.mesh.find(mut parent, f[0].to_u64())
+            if comp_state[r] == 0 {
+                comp_state[r] = if ray.inside(middle(polys[i].0.v)) { 1u8 } else { 2u8 }
+            }
+            ins[i] = comp_state[r] == 1u8
+        }
+        i += 1
+    }
+    (cand, ins)
+}
+
+@inline(never)
+fn flip_all(move ps: Vec<Poly>) -> Vec<Poly> {
+    let out = ps
+    for p in mut out {
+        p.flip()
+    }
+    out
+}
+
+/// Keep n.p <= w. The cut edges of the retained faces run backwards around the
+/// cap. chain_region cancels opposite pairs (including coplanar seams) and
+/// triangulates the remaining loops together, so a bore stays open.
+@inline(never)
+pub fn bisect(m: bob.mesh.Mesh, n: bob.math.V3, w0: f64) -> Option<bob.mesh.Mesh> {
+    let (lo, hi) = m.bbox()
+    let size = hi.sub(lo).len()
+    let eps = size * 1e-9
+    let any_front = false
+    for v in m.verts {
+        if n.dot(v) > w0 + eps {
+            any_front = true
+            break
+        }
+    }
+    if !any_front {
+        return .Some(m.clone())
+    }
+    let any_back = false
+    for v in m.verts {
+        if n.dot(v) < w0 - eps {
+            any_back = true
+            break
+        }
+    }
+    if !any_back {
+        return .Some(bob.mesh.Mesh.new())
+    }
+    // Construct the cap near the origin. Products of distant coordinates
+    // can otherwise lose the area of a small loop to cancellation.
+    let shift = lo.len() > size * 256.0
+    let local = bob.mesh.split_warped(m)
+    if shift {
+        local.transform(bob.math.Mat.translate(lo.neg()))
+    }
+    let w = if shift { w0 - n.dot(lo) } else { w0 }
+    let plane = Plane { n, w }
+    let back: Vec<Poly> = Vec.new()
+    let same: Vec<Poly> = Vec.new()
+    let front: Vec<Poly> = Vec.new()
+    let opp: Vec<Poly> = Vec.new()
+    for ps in to_polys(local) {
+        let p = ps.0.clone()
+        split(plane, move p, mut same, mut opp, mut front, mut back, eps)
+    }
+    pour(same, mut back)
+    let edges: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    let touches: Vec<bob.math.V3> = Vec.new()
+    for p in back {
+        let i = 0u64
+        while i < p.v.len() {
+            let a = p.v[i]
+            let b = p.v[(i + 1) % p.v.len()]
+            if (n.dot(a) - w).abs() <= eps {
+                touches.push(a)
+                if (n.dot(b) - w).abs() <= eps {
+                    edges.push((b, a))
+                    touches.push(a.lerp(b, 0.5))
+                }
+            }
+            i += 1
+        }
+    }
+    // A wall farther than eps from the plane survives the split. Keep
+    // even the doubled T-junction search radius below that distance.
+    let join = eps * 0.25
+    let fails = false
+    if !edges.is_empty() {
+        match chain_region(edges, n, eps, join, false) {
+            .Some(cap) => {
+                for v in move cap {
+                    // A bore tangent to the plane can touch the cap's interior
+                    // even though every edge still has two incident faces.
+                    for q in touches {
+                        if pt_in_convex(q, v, n, -eps) {
+                            fails = true
+                        }
+                    }
+                    if Poly.from_pts(move v) is .Some(p) {
+                        back.push(p)
+                    }
+                }
+            }
+            .None => { fails = bob.mesh.is_watertight(m) }
+        }
+    }
+    let out = from_polys(back, m.mat, m.smooth, join, Vec.new())
+    fix_tjunctions(mut out, join)
+    if shift {
+        out.transform(bob.math.Mat.translate(lo))
+    }
+    out.look_of(m)
+    if fails || !bob.mesh.is_watertight(out) && bob.mesh.is_watertight(m) { .None } else { .Some(out) }
+}
+
+pub fn boolean(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> bob.mesh.Mesh {
+    boolean_in(a.clone(), b, op)
+}
+
+/// boolean() of a part that is not needed after: near the tool it is changed in place.
+@inline(never)
+pub fn boolean_in(move a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> bob.mesh.Mesh {
+    if op == Op.Union {
+        a.uv_with(b)
+    }
+    let r = near_or_moved(mut a, b, op)
+    if r.is_ok() {
+        return a
+    }
+    let o = boolean_try(a, b, op, true)
+    // Not closed: one of them can pass through itself, such as a join() of parts that overlap.
+    if !bob.mesh.is_watertight(o) && bob.mesh.is_watertight(a) && bob.mesh.is_watertight(b) {
+        let ua = untangle(a)
+        let ub = untangle(b)
+        let clean0 = boolean_try(ua, ub, op, false)
+        drop_dust(mut clean0)
+        if bob.mesh.is_watertight(clean0) && !clean0.faces.is_empty() {
+            drop_unused(mut clean0)
+            return clean0
+        }
+    }
+    drop_unused(mut o)
+    o
+}
+
+/// Takes away the pieces and the bubbles that have less than a millionth of the volume: where a
+/// surface passes through itself in a groove, as an offset thread does, it leaves some.
+fn drop_dust(mut m: bob.mesh.Mesh) {
+    let pair = m.tri_mesh()
+    let vs = pair.0
+    let ts = pair.1
+    let flat_ts: Vec<u32> = bob.math.room(ts.len() * 3)
+    for t in ts {
+        flat_ts.push(t[0])
+        flat_ts.push(t[1])
+        flat_ts.push(t[2])
+    }
+    let of = bob.mesh.shells_of(flat_ts, vs.len())
+    let size: Vec<f64> = bob.math.filled(vs.len(), 0.0)
+    let bb = m.bbox()
+    let o = bb.0
+    let all = 0.0
+    for t in ts {
+        let a = t[0].to_u64()
+        let b = t[1].to_u64()
+        let c = t[2].to_u64()
+        let v = vs[a].sub(o).dot(bob.math.tri_normal(o, vs[b], vs[c]))
+        let r = bob.mesh.find(mut of, a)
+        size[r] = size[r] + v
+        all += v
+    }
+    let fi = 0u64
+    while fi < m.faces.len() {
+        if m.faces[fi].len() > 0 {
+            let r = bob.mesh.find(mut of, m.faces[fi][0].to_u64())
+            if size[r].abs() < 1e-6 * all {
+                m.faces[fi].clear()
+            }
+        }
+        fi += 1
+    }
+    drop_small(mut m)
+}
+
+/// boolean_near; new faces that do not close up are tried again with `sides`, where the tool ends
+/// flush with faces of `a`. Only then is the tool moved, by 1e-5, then 1e-4 and 1e-3 of its size,
+/// which breaks near coincidences: a tool with a flush end can leave a lid that thin on its hole.
+@inline(never)
+fn near_or_moved(mut a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> Result<(), bool> {
+    let (lo, hi) = b.bbox()
+    let e = hi.sub(lo).len()
+    let r = boolean_near(mut a, b.clone(), [b.clone()], op, false, false)
+    if match r {
+        .Err(true) => true,
+        _ => false,
+    } {
+        r = boolean_near(mut a, b.clone(), [b.clone()], op, false, true)
+    }
+    let s = 1e-5 * e
+    loop {
+        let more = match r {
+            .Err(true) => s < 2e-3 * e,
+            _ => false,
+        }
+        if !more {
+            break
+        }
+        let t = b.transformed(bob.math.Mat.translate(bob.math.vf(0.31, 0.57, 0.76).mul(s)))
+        r = boolean_near(mut a, t.clone(), [t], op, false, false)
+        s *= 10.0
+    }
+    r
+}
+
+/// A cut from or union with a large part of a tool in the box of few of its faces: the local
+/// boolean of those faces and the ones that touch them replaces them. Err(false) if that does
+/// not apply; Err(true), with the same faces in `a`, if the new ones do not close up with the rest.
+/// With `same`, `a` can be of any size and b is up to 8 `tools`, each away from the others;
+/// Err(false) then if that would split `a` or open or close a tunnel. `sides` is as in face_region.
+@inline(never)
+pub fn boolean_near(mut a: bob.mesh.Mesh, b: bob.mesh.Mesh, tools: [bob.mesh.Mesh], op: Op, same: bool, sides: bool) -> Result<(), bool> {
+    let nv = a.verts.len()
+    if (!same && a.faces.len() < 4096) || b.faces.is_empty() || op == Op.Intersect {
+        return .Err(false)
+    }
+    let (alo, ahi) = a.bbox()
+    let (blo, bhi) = b.bbox()
+    let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len()
+    let outer: Vec<bool> = bob.math.filled(nv, false)
+    let split_res = near_split(mut a, tools, blo, bhi, 1e-6 * scale, ahi.sub(alo).max(bob.math.V3.splat(1e-9)).len(), mut outer, same)
+    let .Some(pair) = split_res else { return .Err(false) }
+    let p = pair.0
+    let ray = pair.1
+    p.verts = std.mem.take(mut a.verts)
+    let (x, y): (Vec<u64>, Vec<u64>) = (Vec.new(), Vec.new())
+    let ok_all = open_dir(p.faces, mut y)
+    let ok = ok_all
+    let pairs: Vec<u64> = bob.math.filled(y.len(), 0u64)
+    let was = pieces(p.faces, nv, y, mut pairs)
+    // Near a whole piece `same_shape` fails: that happens to several tools, and seldom to one.
+    let polys = if tools.len() > 1 && distinct(pairs) < was.1 {
+        Vec.new()
+    } else {
+        let flush = false
+        local_polys(p, b, op, ray, scale, false, sides, mut flush)
+    }
+    a.verts = std.mem.take(mut p.verts)
+    // The corners of p on faces that stay go first in r, so that the weld keeps them in
+    // place; the others leave holes.
+    let seed: Vec<u32> = Vec.new()
+    let sv: Vec<bob.math.V3> = Vec.new()
+    let holes: Vec<u32> = Vec.new()
+    let seen: Vec<bool> = bob.math.filled(nv, false)
+    for f in p.faces {
+        for v in f {
+            let i = v.to_u64()
+            if !seen[i] {
+                seen[i] = true
+                if outer[i] {
+                    seed.push(v)
+                    sv.push(a.verts[i])
+                } else {
+                    holes.push(v)
+                }
+            }
+        }
+    }
+    let d = if op == Op.Union { ahi.max(bhi).sub(alo.min(blo)) } else { ahi.sub(alo) }
+    let eps = 1e-7 * d.len()
+    let r = from_polys(polys, a.mat, a.smooth, eps, sv)
+    if same {
+        // The open edges of p must stay as they are.
+        let at: Vec<u32> = bob.math.filled32(nv, std.u32.MAX)
+        let i = 0u64
+        while i < seed.len() {
+            at[seed[i].to_u64()] = i.to_u32()
+            i += 1
+        }
+        let skip: Vec<u64> = Vec.new()
+        for e in y {
+            let i = at[e >> 32].to_u64()
+            let j = at[e & 0xffff_ffff].to_u64()
+            skip.push(bob.math.ekey(i.to_u32(), j.to_u32()))
+        }
+        bob.math.sort_keys(mut skip)
+        thread_edges(mut r, eps, .Some(skip))
+    } else {
+        fix_tjunctions(mut r, eps)
+    }
+    let loose = drop_flat(mut r, eps)
+    // The seeds keep their index; the other corners fill the holes, then go at the end.
+    let k = seed.len()
+    // With `same`, cut into triangles too: those of two faces can have an edge in common.
+    ok_all = ok_all && r.verts.len() >= k && (!same || open_dir(tri_copy(r).faces, mut Vec.new()))
+    ok = ok_all
+    let map: Vec<u32> = bob.math.room(r.verts.len())
+    let n = nv
+    let j = 0u64
+    while j < r.verts.len() {
+        if j < k {
+            ok = ok && r.verts[j] == a.verts[seed[j].to_u64()]
+            map.push(seed[j])
+        } else if holes.try_pop() is .Some(h) {
+            map.push(h)
+        } else {
+            n = n + 1
+            map.push((n - 1).to_u32())
+        }
+        j += 1
+    }
+    for f in mut r.faces {
+        let vi = 0u64
+        while vi < f.len() {
+            f[vi] = map[f[vi].to_u64()]
+            vi += 1
+        }
+    }
+    // r must meet the rest of `a` as p did.
+    ok = ok && open_dir(r.faces, mut x) && x.len() == y.len()
+    let jj = 0u64
+    while ok && jj < x.len() {
+        ok = x[jj] == y[jj]
+        jj += 1
+    }
+    let closes = ok
+    ok = ok && (!same || same_shape(r.faces, n, x, was, mut pairs))
+    if ok {
+        while a.verts.len() < n {
+            a.verts.push(bob.math.V3.zero())
+        }
+        let j = 0u64
+        while j < map.len() {
+            a.verts[map[j].to_u64()] = r.verts[j]
+            j += 1
+        }
+    }
+    // r's faces, or p's back.
+    if ok {
+        while r.faces.try_pop() is .Some(f) {
+            a.faces.push(f)
+        }
+    } else {
+        while p.faces.try_pop() is .Some(f) {
+            a.faces.push(f)
+        }
+    }
+    if ok && (loose || !holes.is_empty()) {
+        drop_unused(mut a)
+    }
+    if ok { .Ok(()) } else { .Err(!closes) }
+}
+
+/// Whether face f of `a` is in front of a face of t that has all of t behind it.
+@inline(never)
+fn apart(a: bob.mesh.Mesh, f: Vec<u32>, t: bob.mesh.Mesh, pad: f64) -> bool {
+    let j = 0u64
+    while j < t.faces.len() {
+        let g = t.faces[j]
+        let n = t.face_normal(g)
+        let w = n.dot(t.verts[g[0].to_u64()]) + pad
+        let ok = true
+        for v in f {
+            ok = ok && n.dot(a.verts[v.to_u64()]) > w
+        }
+        let i = 0u64
+        while ok && i < t.verts.len() {
+            ok = n.dot(t.verts[i]) <= w
+            i += 1
+        }
+        if ok {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+/// Moves to a new mesh the faces of `a` whose box meets that of one of `tools`, with
+/// `same` only those not apart from it, without `same` also those that touch them, and marks
+/// the corners of the others in `outer`. Gives it with a RayGrid of the faces that a ray along
+/// +x from inside the tools' box lo..hi can meet, or .None if too many faces are near.
+@inline(never)
+@overflow(wrap)
+fn near_split(mut a: bob.mesh.Mesh, tools: [bob.mesh.Mesh], lo: bob.math.V3, hi: bob.math.V3, pad: f64, s: f64, mut outer: Vec<bool>, same: bool) -> Option<(bob.mesh.Mesh, RayGrid)> {
+    let nf = a.faces.len()
+    let close: Vec<bool> = bob.math.filled(nf, false)
+    let seen: Vec<bool> = bob.math.filled(a.verts.len(), false)
+    // For each box a byte with a bit for each side of it a corner is beyond. A face's box meets
+    // it when its corners share no bit, and meets the part of space at +x of it when they share
+    // none but the last.
+    let grown: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    for t in tools {
+        let (l, h) = t.bbox()
+        grown.push((l.sub(bob.math.V3.splat(pad)), h.add(bob.math.V3.splat(pad))))
+    }
+    let code: Vec<u64> = bob.math.room(a.verts.len())
+    for p in a.verts {
+        let c = std.u64.MAX
+        for (l, h) in grown {
+            c = (c << 8) | (if p.x < l.x { 1u64 } else { 0u64 }) | (if p.y < l.y { 2u64 } else { 0u64 }) | (if p.y > h.y { 4u64 } else { 0u64 }) | (if p.z < l.z { 8u64 } else { 0u64 }) | (if p.z > h.z { 16u64 } else { 0u64 }) | (if p.x > h.x { 32u64 } else { 0u64 })
+        }
+        code.push(c)
+    }
+    // Each face as a fan: a ray meets the fan an odd number of times just where it meets the
+    // face, even if the face is not convex.
+    let t: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)> = Vec.new()
+    let cnt = 0u64
+    let fi = 0u64
+    while fi < nf {
+        let f = a.faces[fi]
+        let c = std.u64.MAX
+        for v in f {
+            c &= code[v.to_u64()]
+        }
+        // Whether one of the bytes is 0 in all but the last bit.
+        let m = c & 0x1f1f1f1f1f1f1f1f
+        if m.wrapping_sub(0x0101010101010101) & (m ^ std.u64.MAX) & 0x8080808080808080 != 0 {
+            let i = 2u64
+            while i < f.len() {
+                t.push((a.verts[f[0].to_u64()], a.verts[f[i - 1].to_u64()], a.verts[f[i].to_u64()]))
+                i += 1
+            }
+            let near = false
+            let ti = tools.len()
+            let cc = c
+            while ti > 0 {
+                ti -= 1
+                near = near || (cc & 63) == 0 && !(same && apart(a, f, tools[ti], pad))
+                cc = cc >> 8
+            }
+            if near {
+                close[fi] = true
+                cnt = cnt + 1
+                for v in f {
+                    seen[v.to_u64()] = true
+                }
+            }
+        }
+        fi += 1
+    }
+    if !same && cnt * 2 > nf {
+        return .None
+    }
+    let p = bob.mesh.Mesh.new()
+    let w = 0u64
+    let fi = 0u64
+    while fi < nf {
+        let f = a.faces[fi]
+        let stay = !close[fi]
+        for v in f {
+            stay = stay && (same || !seen[v.to_u64()])
+        }
+        if stay {
+            for v in f {
+                outer[v.to_u64()] = true
+            }
+            a.faces.swap(fi, w)
+            w = w + 1
+        }
+        fi += 1
+    }
+    while a.faces.len() > w {
+        let .Some(f) = a.faces.try_pop() else { break }
+        p.faces.push(f)
+    }
+    .Some((p, RayGrid.of(t, lo, hi, s)))
+}
+
+/// Drops the corners no face uses.
+@inline(never)
+pub fn drop_unused(mut m: bob.mesh.Mesh) {
+    let used: Vec<u32> = bob.math.filled32(m.verts.len(), std.u32.MAX)
+    for f in m.faces {
+        for v in f {
+            used[v.to_u64()] = 0u32
+        }
+    }
+    let n = 0u32
+    let i = 0u64
+    while i < used.len() {
+        if used[i] == 0u32 {
+            used[i] = n
+            let p = m.verts[i]
+            m.verts[n.to_u64()] = p
+            n = n + 1
+        }
+        i += 1
+    }
+    m.verts.truncate(n.to_u64())
+    for f in mut m.faces {
+        let vi = 0u64
+        while vi < f.len() {
+            f[vi] = used[f[vi].to_u64()]
+            vi += 1
+        }
+    }
+}
+
+/// Whether a sorted key list holds `k`.
+@inline(never)
+fn sorted_has(v: Vec<u64>, k: u64) -> bool {
+    let lo = 0u64
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid] < k {
+            lo = mid + 1
+        } else if v[mid] > k {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Puts in `o` the directed edges of `fs` that no face runs the other way, sorted; false if an
+/// edge repeats.
+@inline(never)
+fn open_dir(fs: Vec<Vec<u32>>, mut o: Vec<u64>) -> bool {
+    // Both ways along an edge next to each other: its smaller end, the other one, then the way.
+    let k: Vec<u64> = Vec.new()
+    for f in fs {
+        let a = if f.is_empty() { 0u32 } else { f[f.len() - 1] }
+        for b in f {
+            if a < b {
+                k.push(bob.math.pkey(a, b) << 1)
+            } else {
+                k.push((bob.math.pkey(b, a) << 1) | 1)
+            }
+            a = b
+        }
+    }
+    bob.math.sort_keys(mut k)
+    let i = 0u64
+    while i < k.len() {
+        let e = k[i]
+        i += 1
+        let next = if i < k.len() { k[i] } else { std.u64.MAX }
+        if next == e {
+            return false
+        }
+        if next == (e ^ 1) {
+            // The other way too, and once.
+            i += 1
+            if i < k.len() && k[i] == next {
+                return false
+            }
+        } else if (e >> 33) != ((e >> 1) & 0xffff_ffff) {
+            let a = e >> 33
+            let b = (e >> 1) & 0xffff_ffff
+            if (e & 1) == 0 {
+                o.push((a << 32) | b)
+            } else {
+                o.push((b << 32) | a)
+            }
+        }
+    }
+    bob.math.sort_keys(mut o)
+    true
+}
+
+/// Whether the faces `a` with the open edges `x` have as many holes and tunnels as others with the same,
+/// of which `pieces` gave `j` and `pairs`, and join the same of those edges to one piece, with no piece
+/// apart from them.
+fn same_shape(a: Vec<Vec<u32>>, nv: u64, x: Vec<u64>, j: (i64, u64), mut pairs: Vec<u64>) -> bool {
+    let i = pieces(a, nv, x, mut pairs)
+    // One piece of `a` to each of the others: as many pairs as pieces.
+    i == j && i.1 == distinct(pairs)
+}
+
+/// How many different numbers `v` has.
+@inline(never)
+fn distinct(v: Vec<u64>) -> u64 {
+    let w = v.clone()
+    bob.math.sort_dedup(mut w)
+    w.len()
+}
+
+/// Twice the vertices less the edges plus the faces, but for the open edges, and the number of
+/// pieces; puts the piece of each edge of `x` in the low half of its pair.
+@inline(never)
+fn pieces(fs: Vec<Vec<u32>>, nv: u64, x: Vec<u64>, mut pairs: Vec<u64>) -> (i64, u64) {
+    let chi = 0i64
+    let n = 0u64
+    let p: Vec<u32> = bob.math.filled32(nv, std.u32.MAX)
+    for f in fs {
+        chi = chi + 2
+        let r = std.u64.MAX
+        for v in f {
+            chi = chi - 1
+            let v64 = v.to_u64()
+            if p[v64] == std.u32.MAX {
+                p[v64] = v
+                chi = chi + 2
+                n = n + 1
+            }
+            if r != std.u64.MAX && bob.mesh.fuse(mut p, r, v64) {
+                n = n - 1
+            }
+            r = v64
+        }
+    }
+    let i = 0u64
+    while i < x.len() && i < pairs.len() {
+        let u = bob.mesh.find(mut p, x[i] >> 32)
+        pairs[i] = (pairs[i] << 32) | u
+        i += 1
+    }
+    (chi, n)
+}
+
+/// The boolean by all faces of both. The corners that split_kept drops stay in the list, unused.
+pub fn boolean_try(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op, retry: bool) -> bob.mesh.Mesh {
+    let checked = boolean_checked(a, b, op)
+    let r = checked.0
+    let closed = checked.1
+    split_kept(mut r)
+    if retry && !closed && !bob.mesh.is_watertight(r) && bob.mesh.is_watertight(a) && bob.mesh.is_watertight(b) {
+        // Before moving the tool, try joining cut endpoints at the scale
+        // of the parts. The usual tolerance can erase a short cap segment
+        // on a tiny extrusion while the wall keeps its matching edge.
+        let flush = false
+        let local = boolean_regions(a, b, op, true, false, mut flush)
+        if bob.mesh.is_watertight(local) {
+            split_kept(mut local)
+            return local
+        }
+        // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
+        // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
+        let (lo, hi) = b.bbox()
+        let nudged = b.transformed(bob.math.Mat.translate(bob.math.vf(0.31, 0.57, 0.76).mul(1e-5 * hi.sub(lo).len())))
+        let n = boolean_try(a, nudged, op, false)
+        if bob.mesh.is_watertight(n) {
+            return n
+        }
+    }
+    r
+}
+
+/// Local exact boolean first; falls back to the BSP boolean if the local
+/// result of two closed inputs is not closed.
+@inline(never)
+fn boolean_checked(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> (bob.mesh.Mesh, bool) {
+    if a.faces.is_empty() || b.faces.is_empty() || !bbox_overlap(a, b) {
+        return (boolean_impl(a, b, op), false)
+    }
+    let flush = false
+    let local = boolean_regions(a, b, op, false, false, mut flush)
+    let c = bob.mesh.is_watertight(local)
+    if c || !(bob.mesh.is_watertight(a) && bob.mesh.is_watertight(b)) {
+        return (local, c)
+    }
+    // Closed, but for edges or corners where the solid only touches itself.
+    split_kept(mut local)
+    if bob.mesh.is_watertight(local) {
+        return (local, true)
+    }
+    // Where faces of both lie in one plane, as at the flush end of a tool.
+    if flush {
+        let r = boolean_regions(a, b, op, false, true, mut flush)
+        if bob.mesh.is_watertight(r) {
+            return (r, true)
+        }
+    }
+    // Long polygons that cross at grazing angles can leave cracks that their
+    // triangles don't.
+    if has_polygons(a) || has_polygons(b) {
+        let ta = tri_copy(a)
+        let tb = tri_copy(b)
+        let r = boolean_local(ta, tb, op)
+        if bob.mesh.is_watertight(r) {
+            return (r, true)
+        }
+    }
+    let bsp = boolean_impl(a, b, op)
+    let c2 = bob.mesh.is_watertight(bsp)
+    // Neither is closed: keep the one with fewer open edges.
+    if !c2 && open_edges(local) < open_edges(bsp) {
+        return (local, false)
+    }
+    (bsp, c2)
+}
+
+@inline(never)
+fn has_polygons(m: bob.mesh.Mesh) -> bool {
+    for f in m.faces {
+        if f.len() > 3 {
+            return true
+        }
+    }
+    false
+}
+
+/// The mesh with each face cut into triangles.
+fn tri_copy(m: bob.mesh.Mesh) -> bob.mesh.Mesh {
+    let pair = m.tri_mesh()
+    let vs = pair.0
+    let ts = pair.1
+    let o = m.clone()
+    o.verts = vs
+    o.faces = bob.math.room<Vec<u32>>(ts.len())
+    for t in ts {
+        o.tri(t[0], t[1], t[2])
+    }
+    o
+}
+
+@inline(never)
+fn open_edges(m: bob.mesh.Mesh) -> u64 {
+    let rp = bob.mesh.report(m)
+    rp.boundary_edges + rp.nonmanifold_edges
+}
+
+/// A's polygons then B's, with their places as ids, the number of A's, and the boxes of all.
+@inline(never)
+fn both(a: bob.mesh.Mesh, b: bob.mesh.Mesh) -> (Vec<(Poly, u64)>, u64, Vec<(bob.math.V3, bob.math.V3)>) {
+    let ps = to_polys(a)
+    let na = ps.len()
+    for p in move to_polys(b) {
+        ps.push(p)
+    }
+    let boxes: Vec<(bob.math.V3, bob.math.V3)> = bob.math.room(ps.len())
+    let i = 0u64
+    while i < ps.len() {
+        ps[i].0.id = boxes.len().to_u32()
+        boxes.push(poly_box(ps[i].0))
+        i += 1
+    }
+    (ps, na, boxes)
+}
+
+/// A copy of all the polygons, and the candidates. Of the others, those that are inside, or
+/// outside if not `inner`, go to `out`, turned over if `flip`.
+@inline(never)
+fn sort_out(ps: [(Poly, u64)], cand: Vec<bool>, ins: Vec<bool>, inner: bool, flip: bool, mut out: Vec<Poly>) -> (Vec<Poly>, Vec<Poly>) {
+    let all: Vec<Poly> = bob.math.room(ps.len())
+    let c: Vec<Poly> = Vec.new()
+    let i = 0u64
+    for (p, _) in ps {
+        let p = p.clone()
+        all.push(p.clone())
+        if cand[i] {
+            c.push(p)
+        } else if ins[i] == inner {
+            if flip {
+                p.flip()
+            }
+            out.push(p)
+        }
+        i += 1
+    }
+    (all, c)
+}
+
+fn boolean_impl(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> bob.mesh.Mesh {
+    if a.faces.is_empty() {
+        return if op == Op.Union { b.clone() } else { a.clone() }
+    }
+    if b.faces.is_empty() {
+        return if op == Op.Intersect { bob.mesh.Mesh.new() } else { a.clone() }
+    }
+    if !bbox_overlap(a, b) {
+        if op == Op.Union {
+            let m = a.clone()
+            m.append(b)
+            return m
+        } else if op == Op.Subtract {
+            return a.clone()
+        } else {
+            let m = bob.mesh.Mesh.new()
+            m.mat = a.mat.clone()
+            return m
+        }
+    }
+    let (alo, ahi) = a.bbox()
+    let (blo, bhi) = b.bbox()
+    let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len()
+    let pad = 1e-6 * scale
+    let both_res = both(a, b)
+    let originals = both_res.0
+    let na = both_res.1
+    let boxes = both_res.2
+    let grid_a = Grid.new(boxes[0..na].to_vec())
+    let grid_b = Grid.new(boxes[na..boxes.len()].to_vec())
+    let pa = originals[0..na]
+    let pb = originals[na..originals.len()]
+    let rays = RayGrid.new(b, alo, ahi)
+    let cls_a = classify(a, pa, mut grid_b, rays, pad)
+    let cand_a = cls_a.0
+    let in_a = cls_a.1
+    let rays = RayGrid.new(a, blo, bhi)
+    let cls_b = classify(b, pb, mut grid_a, rays, pad)
+    let cand_b = cls_b.0
+    let in_b = cls_b.1
+    let out: Vec<Poly> = Vec.new()
+    let so_a = sort_out(pa, cand_a, in_a, op == Op.Intersect, false, mut out)
+    let all_a = so_a.0
+    let ca = so_a.1
+    let so_b = sort_out(pb, cand_b, in_b, op != Op.Union, op == Op.Subtract, mut out)
+    let all_b = so_b.0
+    let cb = so_b.1
+    if !ca.is_empty() || !cb.is_empty() {
+        let ta = Bsp.new(all_a)
+        let tb = Bsp.new(all_b)
+        if op != Op.Union {
+            ta.invert()
+        }
+        if op == Op.Intersect {
+            tb.invert()
+        }
+        let a1 = tb.clip_polys(0, if op == Op.Union { ca } else { flip_all(ca) })
+        pour(if op == Op.Union { a1 } else { flip_all(a1) }, mut out)
+        let b1 = ta.clip_polys(0, cb)
+        let b2 = ta.clip_polys(0, flip_all(b1))
+        pour(if op == Op.Subtract { b2 } else { flip_all(b2) }, mut out)
+    }
+    let merged = merge_fragments(out, mut originals, false)
+    let r = from_polys(merged, a.mat, a.smooth, 0.0, Vec.new())
+    r.pivot = a.pivot.clone()
+    r
+}
+
+/// Replaces the fragments of a source polygon by the polygon itself when
+/// every fragment survived. A polygon without corners stands for all of its source, turned over
+/// if its tag is ON_OPP.
+fn merge_fragments(move ps: Vec<Poly>, mut originals: Vec<(Poly, u64)>, general: bool) -> Vec<Poly> {
+    let n = originals.len()
+    let area: Vec<f64> = bob.math.filled(n, 0.0)
+    let count: Vec<u64> = bob.math.filled(n, 0u64)
+    for p in ps {
+        if p.id.to_u64() < n {
+            if !p.v.is_empty() {
+                area[p.id.to_u64()] += poly_area(p)
+            }
+            count[p.id.to_u64()] = count[p.id.to_u64()] + 1
+        }
+    }
+    let done: Vec<bool> = bob.math.filled(n, false)
+    let groups: Vec<Vec<Poly>> = Vec.new()
+    {
+        let gi = 0u64
+        while gi < n {
+            groups.push(Vec.new())
+            gi += 1
+        }
+    }
+    let out: Vec<Poly> = Vec.new()
+    for p in move ps {
+        let id = p.id.to_u64()
+        if id < n && count[id] > 1 {
+            let orig_area = poly_area(originals[id].0)
+            if (area[id] - orig_area).abs() > 1e-9 * bob.math.fmax(orig_area, 1e-12) + 1e-15 {
+                groups[id].push(p)
+            } else {
+                if !done[id] {
+                    done[id] = true
+                    let q = originals[id].0.clone()
+                    if q.n.dot(p.n) < 0.0 {
+                        q.flip()
+                    }
+                    out.push(q)
+                }
+            }
+        } else if p.v.is_empty() {
+            let q = std.mem.replace(mut originals[id].0, p)
+            if originals[id].0.tag == ON_OPP {
+                q.flip()
+            }
+            out.push(q)
+        } else {
+            out.push(p)
+        }
+    }
+    // Partially kept polygons: merge their fragments into one outline.
+    for g in mut groups {
+        if g.len() > 1 {
+            if merge_group(g, general) is .Some(polys) {
+                let n0 = g[0].n
+                let w = g[0].w
+                let id = g[0].id
+                g.clear()
+                for v in move polys {
+                    g.push(Poly { v, n: n0, w, id, tag: 0 })
+                }
+            }
+        }
+        pour(std.mem.take(mut g), mut out)
+    }
+    out
+}
+
+/// Outline of coplanar fragments whose union is one simple polygon.
+fn merge_group(g: Vec<Poly>, general: bool) -> Option<Vec<Vec<bob.math.V3>>> {
+    let m = bob.mesh.Mesh.new()
+    for p in g {
+        let f: Vec<u32> = bob.math.room(p.v.len())
+        for v in p.v {
+            f.push(m.add_vert(v))
+        }
+        m.faces.push(f)
+    }
+    let (lo, hi) = m.bbox()
+    // Scale with the group, not a metre: a 1e-9 weld puts a 1e-9 sliver on its threshold (fuzz seed 35543).
+    let eps = 1e-9 * bob.math.fmax(1e-12, hi.sub(lo).len())
+    bob.mesh.weld(mut m, eps)
+    fix_tjunctions(mut m, eps)
+    let loops = match boundary_loops(m) {
+        .Some(ls) => ls,
+        .None => return .None,
+    }
+    let n0 = g[0].n
+    let d = 1.0
+    let convex = false
+    if loops.len() == 1 {
+        let lc = lone_loop(loops[0], n0)
+        d = lc.0
+        convex = lc.1
+    }
+    if !(d < 0.5) {
+        // BSP clipping needs convex polygons (collinear points allowed).
+        if convex {
+            return .Some(loops)
+        }
+        if general {
+            return triangulate_loops(loops, n0, eps)
+        }
+    }
+    .None
+}
+
+/// Cancel opposite edges and walk the unpaired ones in face order.
+@inline(never)
+pub fn boundary_loops(m: bob.mesh.Mesh) -> Option<Vec<Vec<bob.math.V3>>> {
+    let edges: Vec<(u32, u32)> = Vec.new()
+    for f in m.faces {
+        let k = f.len()
+        let i = 0u64
+        while i < k {
+            edges.push((f[i], f[(i + 1) % k]))
+            i += 1
+        }
+    }
+    let keys: Vec<u64> = bob.math.room(edges.len())
+    for (a, b) in edges {
+        keys.push(bob.math.ekey(a, b))
+    }
+    let ord = bob.math.sort_order(keys)
+    let alive: Vec<bool> = bob.math.filled(edges.len(), true)
+    let i = 0u64
+    while i < ord.len() {
+        let j = i
+        let ahead = 0u64
+        while j < ord.len() && keys[ord[j]] == keys[ord[i]] {
+            if edges[ord[j]].0 < edges[ord[j]].1 {
+                ahead += 1
+            }
+            j += 1
+        }
+        // Cancel forward/backward pairs inside the run, the last first.
+        let pairs = std.num.min(ahead, (j - i) - ahead)
+        let left0 = pairs
+        let left1 = pairs
+        let kk = j
+        while kk > i {
+            kk -= 1
+            let e = ord[kk]
+            if edges[e].0 < edges[e].1 {
+                if left0 > 0 {
+                    left0 -= 1
+                    alive[e] = false
+                }
+            } else {
+                if left1 > 0 {
+                    left1 -= 1
+                    alive[e] = false
+                }
+            }
+        }
+        i = j
+    }
+    let rest: Vec<(u32, u32)> = Vec.new()
+    let ei = 0u64
+    while ei < edges.len() {
+        if alive[ei] {
+            rest.push(edges[ei])
+        }
+        ei += 1
+    }
+    if rest.len() < 3 {
+        return .None
+    }
+    // Successors must be unique (no touching loops).
+    let nv = m.verts.len()
+    let next: Vec<u32> = bob.math.filled32(nv, std.u32.MAX)
+    for (a, b) in rest {
+        if next[a.to_u64()] != std.u32.MAX {
+            return .None
+        }
+        next[a.to_u64()] = b
+    }
+    let loops_opt = walk_loops(rest, next, m.verts)
+    let .Some(loops) = loops_opt else { return .None }
+    let total = 0u64
+    for l in loops {
+        total = total + l.len()
+    }
+    if total != rest.len() {
+        return .None
+    }
+    .Some(loops)
+}
+
+/// Close simple boundary loops for remeshing. The fans run opposite the
+/// existing edges. Signed crossings cancel where coplanar fans overlap,
+/// including an inner loop around a bore. Only the sampling triangles change.
+pub fn cap_openings(m: bob.mesh.Mesh, mut tris: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)>) -> bool {
+    let loops = match boundary_loops(m) { .Some(ls) => ls, .None => return false }
+    for r in loops {
+        if r.len() < 3 { return false }
+    }
+    for ring in loops {
+        let center = bob.math.V3.zero()
+        for p in ring { center = center.add(p) }
+        center = center.mul(1.0 / ring.len().to_f64())
+        let prev = ring[ring.len() - 1]
+        for p in ring {
+            tris.push((center, p, prev))
+            prev = p
+        }
+    }
+    true
+}
+
+@inline(never)
+fn round_from(poly: Vec<u64>, i: u64, n: u64, mut out: Vec<u64>) {
+    let j = i
+    while j < i + n {
+        out.push(poly[j % poly.len()])
+        j += 1
+    }
+}
+
+/// The side of `poly` from a to b.
+@inline(never)
+fn side_of(poly: Vec<u64>, a: u64, b: u64) -> Option<u64> {
+    let i = 0u64
+    while i < poly.len() {
+        if poly[i] == a && poly[(i + 1) % poly.len()] == b {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+@inline(never)
+fn convex_at(merged: Vec<u64>, pts: Vec<(f64, f64)>, i: u64, tol: f64) -> bool {
+    let m = merged.len()
+    let pv = pts[merged[(i + m - 1) % m]]
+    let c = pts[merged[i]]
+    let nx = pts[merged[(i + 1) % m]]
+    let scale = ((c.0 - pv.0).abs() + (c.1 - pv.1).abs()) * ((nx.0 - c.0).abs() + (nx.1 - c.1).abs())
+    cross2(pv, c, nx) >= -tol * scale
+}
+
+/// Hertel-Mehlhorn: drop triangulation diagonals while pieces stay convex.
+@inline(never)
+fn convex_merge(move tris: Vec<Vec<u64>>, pts: Vec<(f64, f64)>) -> Vec<Vec<u64>> {
+    let polys = tris
+    let np = polys.len()
+    // The polygon that each one went into, itself for those left.
+    let owner: Vec<u32> = bob.math.iota32(np.to_u32())
+    // Edges shared by exactly two triangles, in edge-key order.
+    let ks: Vec<u64> = bob.math.room(np * 3)
+    for t in polys {
+        let a0 = t[2]
+        for b in t {
+            ks.push(bob.math.ekey(a0.to_u32(), b.to_u32()))
+            a0 = b
+        }
+    }
+    let ord = bob.math.sort_order(ks)
+    let tol = 1e-12
+    let i = 0u64
+    while i < ord.len() {
+        let k = ks[ord[i]]
+        let j = i + 1
+        while j < ord.len() && ks[ord[j]] == k {
+            j += 1
+        }
+        let first = i
+        let two = j - i == 2
+        i = j
+        if !two {
+            continue
+        }
+        let a_in = k >> 32
+        let b_in = k & 0xffff_ffff
+        let p = bob.mesh.find(mut owner, ord[first] / 3)
+        let q = bob.mesh.find(mut owner, ord[first + 1] / 3)
+        if p == q {
+            continue
+        }
+        // Orient: P holds a->b, Q holds b->a.
+        let ori = match side_of(polys[p], a_in, b_in) {
+            .Some(idx) => (a_in, b_in, idx),
+            .None => match side_of(polys[p], b_in, a_in) {
+                .Some(idx) => (b_in, a_in, idx),
+                .None => continue,
+            },
+        }
+        let aa = ori.0
+        let bb = ori.1
+        let pi = ori.2
+        let qi = match side_of(polys[q], bb, aa) {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        let pk = polys[p].len()
+        let qk = polys[q].len()
+        // P rotated to start at b and end at a; Q rotated to start at a and end at b.
+        let merged: Vec<u64> = bob.math.room(pk + qk - 2)
+        round_from(polys[p], pi + 1, pk, mut merged)
+        round_from(polys[q], qi + 2, qk - 2, mut merged)
+        // Convexity at a and b.
+        let ia = pk - 1
+        let ib = 0u64
+        if !(convex_at(merged, pts, ia, tol) && convex_at(merged, pts, ib, tol)) {
+            continue
+        }
+        polys[p] = merged
+        owner[q] = p.to_u32()
+    }
+    let out: Vec<Vec<u64>> = Vec.new()
+    let i = 0u64
+    while i < np {
+        if owner[i].to_u64() == i {
+            out.push(std.mem.take(mut polys[i]))
+        }
+        i += 1
+    }
+    out
+}
+
+/// 2D coordinates of a point in the plane with normal `n`.
+@inline(never)
+fn proj2(p: bob.math.V3, n: bob.math.V3) -> (f64, f64) {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    if az >= ax && az >= ay {
+        if n.z > 0.0 { (p.x, p.y) } else { (p.y, p.x) }
+    } else if ax >= ay {
+        if n.x > 0.0 { (p.y, p.z) } else { (p.z, p.y) }
+    } else if n.y > 0.0 {
+        (p.z, p.x)
+    } else {
+        (p.x, p.z)
+    }
+}
+
+@inline(never)
+pub fn area2(l: Vec<(f64, f64)>) -> f64 {
+    let k = l.len()
+    let s = 0.0
+    let i = 0u64
+    while i < k {
+        let a = l[i];
+        let b = l[(i + 1) % k];
+        s += a.0 * b.1 - b.0 * a.1
+        i += 1
+    }
+    s * 0.5
+}
+
+pub fn cross2(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+pub fn seg_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let d1 = cross2(a, b, c)
+    let d2 = cross2(a, b, d)
+    let d3 = cross2(c, d, a)
+    let d4 = cross2(c, d, b)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+@inline(never)
+fn pt_in_loop(p: (f64, f64), l: Vec<(f64, f64)>) -> bool {
+    let k = l.len()
+    let c = false
+    let i = 0u64
+    while i < k {
+        let a = l[i];
+        let b = l[(i + 1) % k];
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x = a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0)
+            if x > p.0 {
+                c = !c
+            }
+        }
+        i += 1
+    }
+    c
+}
+
+/// Triangulates coplanar outer loops (CCW about n) with holes (CW).
+/// Whether the ring, as one face, is convex.
+@inline(never)
+fn ring_is_convex(ring3: Vec<bob.math.V3>) -> bool {
+    ring_shape(ring3).1
+}
+
+/// The unit normal (Newell's) of a ring of points, and whether the ring is convex: what
+/// Mesh.face_normal and face_is_convex find for a face of those points, without the mesh.
+@inline(never)
+fn ring_shape(r: Vec<bob.math.V3>) -> (bob.math.V3, bool) {
+    let k = r.len()
+    let n = bob.math.V3.zero()
+    let i = 0u64
+    while i < k {
+        let a = (r[i])
+        let b = (r[(i + 1) % k])
+        n.x += (a.y - b.y) * (a.z + b.z)
+        n.y += (a.z - b.z) * (a.x + b.x)
+        n.z += (a.x - b.x) * (a.y + b.y)
+        i = (i + 1)
+    }
+    let n = n.norm_in()
+    let i = 0u64
+    while i < k {
+        let a = (r[i])
+        let b = (r[(i + 1) % k])
+        let c = (r[(i + 2) % k])
+        let e1 = b.sub(a)
+        let e2 = c.sub(b)
+        let cr = e1.cross(e2).dot(n)
+        let scale = e1.len() * e2.len()
+        if cr < -1e-9 * scale {
+            return (n, false)
+        }
+        i = (i + 1)
+    }
+    (n, true)
+}
+
+/// Triangulates a simple ring, or .None if it has no ear left. A corner nearer to an ear's edge
+/// than `tol` of its length counts as inside the ear.
+@inline(never)
+fn ear_clip(ring2: Vec<(f64, f64)>, tol: f64) -> Option<Vec<Vec<u64>>> {
+    let ps: Vec<bob.math.V3> = Vec.new()
+    for p in ring2 {
+        ps.push(bob.math.v3(p.0, p.1, 0.0))
+    }
+    let tris: Vec<[u32; 3]> = Vec.new()
+    let r = bob.mesh.clip_ears(ps, bob.math.v3(0.0, 0.0, 1.0), 0.0, tol, mut tris)
+    if r.len() > 3 || ps.len() > 100003 {
+        return .None
+    }
+    let out: Vec<Vec<u64>> = Vec.new()
+    for t in tris {
+        out.push([t[0].to_u64(), t[1].to_u64(), t[2].to_u64()].to_vec())
+    }
+    out.push(r)
+    .Some(out)
+}
+
+/// Whether the ears that a ring was divided into cover it once; false for .None. Their areas add up
+/// to the ring's and all but the last are positive, so they do unless that one is the wrong way
+/// round.
+fn covers(tris: Option<Vec<Vec<u64>>>, ring2: Vec<(f64, f64)>) -> bool {
+    let t = match tris {
+        .Some(ts) => ts,
+        .None => return false,
+    }
+    let last = t[t.len() - 1]
+    let q0 = ring2[last[0]]
+    let q1 = ring2[last[1]]
+    let q2 = ring2[last[2]]
+    cross2(q0, q1, q2) >= -1e-9 * area2(ring2)
+}
+
+/// Whether the segment from p to q crosses an edge of loop l (seg_cross for each, with the side
+/// of each corner worked out once) or passes through a corner of l. A bridge through a corner or
+/// along an edge, as between holes in line, folds the ring over itself there, and it can end
+/// without an ear.
+@inline(never)
+fn loop_blocks(p: (f64, f64), q: (f64, f64), l: Vec<(f64, f64)>) -> bool {
+    let x = q.0 - p.0
+    let y = q.1 - p.1
+    let l2 = x * x + y * y
+    if l.is_empty() {
+        return false
+    }
+    let c = l[l.len() - 1]
+    let d1 = cross2(p, q, c)
+    for d in l {
+        let d2 = cross2(p, q, d)
+        if d2.abs() <= 1e-9 * l2 {
+            let t = (d.0 - p.0) * x + (d.1 - p.1) * y
+            if t > 0.0 && t < l2 {
+                return true
+            }
+        }
+        if (d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0) {
+            let d3 = cross2(c, d, p)
+            let d4 = cross2(c, d, q)
+            if (d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0) {
+                return true
+            }
+        }
+        c = d
+        d1 = d2
+    }
+    false
+}
+
+/// First ring vertex, nearest first, that a bridge from hole point hp can
+/// reach inside the ring's cone without crossing the ring or a remaining
+/// hole or passing through a corner of them; std.u64.MAX if none.
+@inline(never)
+fn bridge_pick(ring2: Vec<(f64, f64)>, hp: (f64, f64), loops2: Vec<Vec<(f64, f64)>>, boxes: Vec<(bob.math.V3, bob.math.V3)>, rest: [u64]) -> u64 {
+    let k = ring2.len()
+    // One of the first few nearly always does: those are looked for one at a time, and all are
+    // sorted only if they fail.
+    let ord: Vec<u64> = Vec.new()
+    let last: (f64, u64) = (-1.0, 0u64)
+    let t = 0u64
+    while t < k {
+        let j = 0u64
+        if t < 12 {
+            let m: (f64, u64) = (std.f64.INFINITY, std.u64.MAX)
+            let i = 0u64
+            while i < k {
+                let q = ring2[i]
+                let x = (q.0 - hp.0) * (q.0 - hp.0) + (q.1 - hp.1) * (q.1 - hp.1)
+                if x < m.0 && (x > last.0 || (x == last.0 && i > last.1)) {
+                    m = (x, i)
+                }
+                i += 1
+            }
+            last = m
+            if m.1 == std.u64.MAX {
+                break
+            }
+            j = m.1
+        } else {
+            if t == 12 {
+                let ks: Vec<u64> = bob.math.room(k)
+                for q in ring2 {
+                    let x = (q.0 - hp.0) * (q.0 - hp.0) + (q.1 - hp.1) * (q.1 - hp.1)
+                    ks.push(bob.math.fkey(x))
+                }
+                ord = bob.math.sort_order(ks)
+            }
+            j = ord[t]
+        }
+        t += 1
+        let q = ring2[j]
+        // Bridge must point into the ring's interior at q.
+        let pv = ring2[(j + k - 1) % k]
+        let nx = ring2[(j + 1) % k]
+        let convex_q = cross2(pv, q, nx) > 0.0
+        let inside_cone = if convex_q {
+            cross2(pv, q, hp) > 0.0 && cross2(q, nx, hp) > 0.0
+        } else {
+            !(cross2(pv, q, hp) <= 0.0 && cross2(q, nx, hp) <= 0.0)
+        }
+        // The box of the bridge: a loop farther from it than rounding goes is not in the way.
+        let a = bob.math.v3(hp.0, hp.1, 0.0)
+        let b = bob.math.v3(q.0, q.1, 0.0)
+        let lo = a.min(b)
+        let hi = a.max(b)
+        let pad = 1e-6 * ((hi.x - lo.x) + (hi.y - lo.y))
+        if !inside_cone {
+            continue
+        }
+        let blocked = false
+        for h in rest {
+            let bx = boxes[h]
+            if boxes_overlap(lo, hi, bx.0, bx.1, pad) && loop_blocks(hp, q, loops2[h]) {
+                blocked = true
+                break
+            }
+        }
+        if blocked || loop_blocks(hp, q, ring2) {
+            continue
+        }
+        return j
+    }
+    std.u64.MAX
+}
+
+/// Makes `ring` into ring[..=pick], `hole` from hv around back to hv, ring[pick..].
+@inline(never)
+fn splice<T: Copy>(mut ring: Vec<T>, pick: u64, hole: Vec<T>, hv: u64) {
+    let more = hole.len() + 2
+    let t = 0u64
+    while t < more {
+        let x = ring[pick].clone()
+        ring.push(move x)
+        t += 1
+    }
+    let j = ring.len()
+    while j > pick + more {
+        j -= 1
+        let x = ring[j - more].clone()
+        ring[j] = move x
+    }
+    let t = 0u64
+    while t <= hole.len() {
+        let x = hole[(hv + t) % hole.len()].clone()
+        ring[pick + 1 + t] = move x
+        t += 1
+    }
+}
+
+@inline(never)
+fn max_x(l: Vec<(f64, f64)>) -> (u64, f64) {
+    let bi = 0u64
+    let j = 1u64
+    while j < l.len() {
+        if l[j].0 > l[bi].0 {
+            bi = j
+        }
+        j += 1
+    }
+    (bi, l[bi].0)
+}
+
+pub fn triangulate_loops(move loops: Vec<Vec<bob.math.V3>>, n: bob.math.V3, _eps: f64) -> Option<Vec<Vec<bob.math.V3>>> {
+    // Drop collinear vertices.
+    let loops3: Vec<Vec<bob.math.V3>> = Vec.new()
+    for l in move loops {
+        let k = l.len()
+        let o: Vec<bob.math.V3> = bob.math.room(k)
+        let i = 0u64
+        while i < k {
+            let a = l[(i + k - 1) % k]
+            let b = l[i]
+            let c = l[(i + 1) % k]
+            let cr = b.sub(a).cross(c.sub(b))
+            if cr.len() > 1e-12 * (b.sub(a).len() * c.sub(b).len() + 1e-30) {
+                o.push(b)
+            }
+            i += 1
+        }
+        if o.len() >= 3 { loops3.push(o) }
+    }
+    let loops2: Vec<Vec<(f64, f64)>> = Vec.new()
+    let boxes: Vec<(bob.math.V3, bob.math.V3)> = bob.math.room(loops3.len())
+    for l in loops3 {
+        let flat: Vec<(f64, f64)> = bob.math.room(l.len())
+        let bx = (bob.math.V3.splat(1e300), bob.math.V3.splat(-1e300))
+        for p in l {
+            let q = proj2(p, n)
+            let r = bob.math.v3(q.0, q.1, 0.0)
+            bx = (bx.0.min(r), bx.1.max(r))
+            flat.push(q)
+        }
+        loops2.push(flat)
+        boxes.push(bx)
+    }
+    let outers: Vec<u64> = Vec.new()
+    let holes: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < loops2.len() {
+        if area2(loops2[i]) > 0.0 {
+            outers.push(i)
+        } else {
+            holes.push(i)
+        }
+        i += 1
+    }
+    let result: Vec<Vec<bob.math.V3>> = Vec.new()
+    let ok = true
+    let assigned: Vec<u64> = bob.math.filled(loops2.len(), std.u64.MAX)
+    for h in holes {
+        for o in outers {
+            if pt_in_loop(loops2[h][0], loops2[o]) {
+                // Pick the smallest containing outer.
+                let cur = assigned[h]
+                if cur == std.u64.MAX || area2(loops2[o]) < area2(loops2[cur]) {
+                    assigned[h] = o
+                }
+            }
+        }
+        ok = ok && assigned[h] != std.u64.MAX
+    }
+    for o in outers {
+        if !ok {
+            break
+        }
+        let ring3: Vec<bob.math.V3> = loops3[o].clone()
+        let ring2: Vec<(f64, f64)> = loops2[o].clone()
+        let hs: Vec<u64> = Vec.new()
+        for h in holes {
+            if assigned[h] == o {
+                hs.push(h)
+            }
+        }
+        if hs.is_empty() && ring_is_convex(ring3) {
+            result.push(ring3)
+            continue
+        }
+        // Bridge holes in order of decreasing max x, those of a column by y: in the order they
+        // come, a grid of holes can end in a ring that has no ear.
+        {
+            let ks: Vec<u64> = bob.math.room(hs.len())
+            for h in hs {
+                let l = loops2[h]
+                let mx = max_x(l)
+                ks.push(bob.math.fkey(mx.1 - l[mx.0].1 * 1e-9) ^ std.u64.MAX)
+            }
+            let ord = bob.math.sort_order(ks)
+            let s: Vec<u64> = bob.math.room(hs.len())
+            for i in ord {
+                s.push(hs[i])
+            }
+            hs = s
+        }
+        let hi = 0u64
+        while ok && hi < hs.len() {
+            let h = hs[hi]
+            let hv = max_x(loops2[h]).0
+            let hp = loops2[h][hv]
+            // Closest ring vertex visible from hp.
+            let pick = bridge_pick(ring2, hp, loops2, boxes, hs[hi..])
+            if pick == std.u64.MAX {
+                ok = false
+                break
+            }
+            splice(mut ring2, pick, loops2[h], hv)
+            splice(mut ring3, pick, loops3[h], hv)
+            hi += 1
+        }
+        // Ear clipping on the (possibly bridged) ring. Where corners are in line, rounding can let
+        // an ear be cut over one of them. Then no ear is left before the end, or the last one lies
+        // the wrong way round over the others: clip again with corners near an ear's edge counted
+        // as inside, and keep that if it covers the ring once. If it does not, the first result
+        // stays, even folded: without one, cut splits the face by every wall, which can leave gaps.
+        let tris = if ok { ear_clip(ring2, 0.0) } else { Option<Vec<Vec<u64>>>.None }
+        let tris2 = if ok && !covers(tris, ring2) {
+            let again = ear_clip(ring2, 1e-9)
+            if covers(again, ring2) { again } else { tris }
+        } else {
+            tris
+        }
+        ok = tris2 is .Some(_)
+        if tris2 is .Some(ts) {
+            let polys = convex_merge(ts, ring2)
+            for p in move polys {
+                let l: Vec<bob.math.V3> = bob.math.room(p.len())
+                for i in p {
+                    l.push(ring3[i])
+                }
+                result.push(l)
+            }
+        }
+    }
+    if ok { .Some(result) } else { .None }
+}
+
+/// Weld, repair T-junctions and drop slivers.
+/// Solids that touch only along an edge or at a vertex share that edge or
+/// vertex after welding, which leaves a non-manifold surface (an edge with
+/// four faces, or a vertex whose faces form two separate fans). Gives every
+/// fan of faces around a vertex its own copy of the vertex, so such pieces
+/// become separate closed shells. Only applied when every edge is balanced
+/// (as many a->b as b->a half-edges); open or inconsistent meshes are left as is.
+/// Then drops the corners that are none.
+pub fn split_nonmanifold(mut m: bob.mesh.Mesh) {
+    if split_kept(mut m) {
+        drop_unused(mut m)
+    }
+}
+
+/// split_nonmanifold, but the places of the corners it drops stay in the list; gives whether any do.
+@inline(never)
+fn split_kept(mut m: bob.mesh.Mesh) -> bool {
+    let (lo, hi) = m.bbox()
+    let eps = 1e-7 * hi.sub(lo).len()
+    let orig: Option<bob.mesh.Mesh> = .None
+    while !split_fans(mut m, true, eps, mut orig) {}
+    // Pairing faces by the solid between them can disagree with how the fans
+    // at the edge's ends connect; keep whichever split leaves fewer open edges.
+    if orig is .Some(_) {
+        let .Some(o) = std.Option.take(mut orig) else { return drop_flat(mut m, eps) }
+        let discarded: Option<bob.mesh.Mesh> = .None
+        split_fans(mut o, false, eps, mut discarded)
+        if open_edges(o) < open_edges(m) {
+            let old = m.clone()
+            m = o
+            o = old
+        }
+    }
+    drop_flat(mut m, eps)
+}
+
+/// Gives each fan of faces around a vertex its own copy of the vertex. With
+/// `radial`, faces around a non-manifold edge are first paired by the solid
+/// between them (see pair_radial), and `orig` keeps the mesh as it was.
+/// False if it only closed such edges that were hardly any longer than the weld distance, where the
+/// angles of the faces say nothing: it is to be called again then.
+fn split_fans(mut m: bob.mesh.Mesh, radial: bool, eps: f64, mut orig: Option<bob.mesh.Mesh>) -> bool {
+    // Corners in face order. For each the vertex it sits at and the next corner of its face, to
+    // whose vertex its directed edge runs.
+    let cv: Vec<(u32, u32)> = Vec.new()
+    let corners: Vec<(u64, u64)> = Vec.new()
+    let keys: Vec<u64> = Vec.new()
+    let fi = 0u64
+    while fi < m.faces.len() {
+        let f = m.faces[fi]
+        let k = f.len()
+        let base = cv.len()
+        let i = 0u64
+        while i < k {
+            let next = (i + 1) % k
+            cv.push((f[i], (base + next).to_u32()))
+            corners.push((fi, i))
+            keys.push(bob.math.pkey(std.num.min(f[i], f[next]), std.num.max(f[i], f[next])))
+            i += 1
+        }
+        fi += 1
+    }
+    let nc = keys.len()
+    let parent: Vec<u32> = bob.math.iota32(nc.to_u32())
+    // Corners grouped by undirected edge. Every edge must be balanced (as many
+    // a->b as b->a); otherwise the mesh is open or inconsistently wound, and
+    // not ours to fix. dcount[c]: how many corners run c's directed edge.
+    let ord = bob.math.sort_order(keys)
+    let dcount: Vec<u64> = bob.math.filled(nc, 0u64)
+    let joins: Vec<(u64, u64)> = Vec.new()
+    let nonman = false
+    let even = true
+    let short: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < nc {
+        let key = keys[ord[i]]
+        let e = i + 1
+        while e < nc && keys[ord[e]] == key {
+            e += 1
+        }
+        let c0 = ord[i]
+        if (key >> 32) == (key & 0xFFFF_FFFF) {
+            // A loop a->a is its own reverse.
+            let run = e - i
+            let j = i
+            while j < e {
+                dcount[ord[j]] = run
+                j += 1
+            }
+            if run == 1 {
+                joins.push((c0, cv[c0].1.to_u64()))
+            } else {
+                nonman = true
+            }
+        } else {
+            let fw = 0u64
+            let cf = 0u64
+            let cb = 0u64
+            let j = i
+            while j < e {
+                let c = ord[j]
+                if cv[c].0.to_u64() == (key >> 32) {
+                    fw = fw + 1
+                    cf = c
+                } else {
+                    cb = c
+                }
+                j += 1
+            }
+            if fw != (e - i) - fw {
+                even = false
+                break
+            }
+            let j = i
+            while j < e {
+                dcount[ord[j]] = fw
+                j += 1
+            }
+            // A manifold edge (one a->b, one b->a): the corner at a leaving
+            // along a->b and the corner at a entered along b->a lie in the same
+            // fan, and likewise at b.
+            if fw == 1 {
+                joins.push((cf, cv[cb].1.to_u64()))
+                joins.push((cb, cv[cf].1.to_u64()))
+            } else {
+                nonman = true
+                if radial && next_to(m, (key >> 32).to_u32(), (key & 0xffff_ffff).to_u32(), eps * eps * 64.0) {
+                    short.push(key)
+                }
+            }
+        }
+        i = e
+    }
+    if !even || !short.is_empty() {
+        if even {
+            for key in short {
+                let a = (key >> 32).to_u32()
+                let b = (key & 0xffff_ffff).to_u32()
+                let fi = 0u64
+                while fi < m.faces.len() {
+                    let flen = m.faces[fi].len()
+                    let last0 = m.faces[fi][flen - 1]
+                    let last = if last0 == b { a } else { last0 }
+                    let n = 0u64
+                    let j = 0u64
+                    while j < flen {
+                        let v0 = m.faces[fi][j]
+                        let v = if v0 == b { a } else { v0 }
+                        m.faces[fi][n] = v
+                        if v != last {
+                            n = n + 1
+                        }
+                        last = v
+                        j += 1
+                    }
+                    m.faces[fi].truncate(n)
+                    fi += 1
+                }
+                drop_small(mut m)
+            }
+        }
+        return !even
+    }
+    if nonman && radial {
+        orig = .Some(m.clone())
+        pair_radial(m, dcount, corners, cv, mut parent)
+    }
+    for (a, b) in joins {
+        bob.mesh.fuse(mut parent, a, b)
+    }
+    // One vertex copy per (vertex, fan root), made in the order of the corners that first need it.
+    let first_root: Vec<u64> = bob.math.filled(m.verts.len(), std.u64.MAX)
+    let need: Vec<u64> = Vec.new()
+    let keys2: Vec<u64> = Vec.new()
+    let ci = 0u64
+    while ci < nc {
+        let v = cv[ci].0.to_u64()
+        let r = bob.mesh.find(mut parent, ci)
+        if first_root[v] == std.u64.MAX {
+            first_root[v] = r
+        } else if first_root[v] != r {
+            need.push(ci)
+            keys2.push((v << 32) | r)
+        }
+        ci += 1
+    }
+    // Corners with the same key run together, in corner order, so the first of each run comes
+    // first among them.
+    let ord2 = bob.math.sort_order(keys2)
+    let lead: Vec<u64> = bob.math.filled(need.len(), 0u64)
+    let i = 0u64
+    while i < ord2.len() {
+        let first = ord2[i]
+        let key = keys2[first]
+        while i < ord2.len() && keys2[ord2[i]] == key {
+            lead[ord2[i]] = first
+            i += 1
+        }
+    }
+    // From here on `lead` has the copies of those that are done.
+    let j = 0u64
+    while j < need.len() {
+        let ci = need[j]
+        let l = lead[j]
+        let nv = 0u32
+        if l == j {
+            let p = m.verts[cv[ci].0.to_u64()]
+            nv = m.add_vert(p)
+        } else {
+            nv = lead[l].to_u32()
+        }
+        lead[j] = nv.to_u64()
+        let fi = corners[ci].0
+        let ii = corners[ci].1
+        m.faces[fi][ii] = nv
+        j += 1
+    }
+    true
+}
+
+/// Around each non-manifold edge, pairs every face that runs a->b with the
+/// face that runs b->a next to it on the solid side, and joins their corners
+/// as a manifold edge would. Two solids that touch along an edge then split
+/// into separate fans at the edge's pinched ends only, instead of opening up
+/// wherever the edge ends at a vertex that also joins them.
+/// The run of entries equal to k in a sorted list.
+@inline(never)
+fn key_range(sk: Vec<u64>, k: u64) -> (u64, u64) {
+    let lo = 0u64
+    while lo < sk.len() && sk[lo] < k {
+        lo += 1
+    }
+    let hi = lo
+    while hi < sk.len() && sk[hi] == k {
+        hi += 1
+    }
+    (lo, hi)
+}
+
+fn pair_radial(m: bob.mesh.Mesh, dcount: Vec<u64>, corners: Vec<(u64, u64)>, cv: Vec<(u32, u32)>, mut parent: Vec<u32>) {
+    // Corners leaving along a non-manifold directed edge, sorted by edge.
+    let keys: Vec<u64> = Vec.new()
+    let cis: Vec<u64> = Vec.new()
+    let ci = 0u64
+    while ci < cv.len() {
+        if dcount[ci] > 1 {
+            let v = cv[ci].0
+            let next = cv[ci].1.to_u64()
+            let b = cv[next].0
+            keys.push(bob.math.pkey(v, b))
+            cis.push(ci)
+        }
+        ci += 1
+    }
+    let ord = bob.math.sort_order(keys)
+    let sk: Vec<u64> = bob.math.room(ord.len())
+    let sc: Vec<u64> = bob.math.room(ord.len())
+    for j in ord {
+        sk.push(keys[j])
+        sc.push(cis[j])
+    }
+    let r = 0u64
+    while r < sk.len() {
+        let kr = key_range(sk, sk[r])
+        let f0 = kr.0
+        let f1 = kr.1
+        r = f1
+        let a = (sk[f0] >> 32).to_u32()
+        let b = (sk[f0] & 0xffff_ffff).to_u32()
+        if a > b {
+            continue
+        }
+        let br = key_range(sk, bob.math.pkey(b, a))
+        let b0 = br.0
+        let b1 = br.1
+        let pa = m.verts[a.to_u64()]
+        let d = m.verts[b.to_u64()].sub(pa).norm_in()
+        let u = if d.x.abs() < 0.9 { bob.math.v3(1.0, 0.0, 0.0) } else { bob.math.v3(0.0, 1.0, 0.0) }
+        let u = u.sub(d.mul(u.dot(d))).norm_in()
+        let w = d.cross(u)
+        // Angle of each face around the edge; corners f0..f1 run a->b.
+        let ks: Vec<u64> = Vec.new()
+        let cs: Vec<(u64, bool)> = Vec.new()
+        let j = f0
+        while j < f1 + b1 - b0 {
+            let is_fwd = j < f1
+            let c = sc[if is_fwd { j } else { j - f1 + b0 }]
+            let n = m.face_normal(m.faces[corners[c].0])
+            // Direction from the edge into the face.
+            let t = if is_fwd { n.cross(d) } else { d.cross(n) }
+            ks.push(bob.math.fkey(t.dot(w).atan2(t.dot(u))))
+            cs.push((c, is_fwd))
+            j += 1
+        }
+        let ord2 = bob.math.sort_order(ks)
+        let nn = ord2.len()
+        // Faces must alternate in direction around the edge, with no ties.
+        let ok = nn >= 4 && nn % 2 == 0
+        let j = 0u64
+        while ok && j < nn {
+            let p = ord2[j]
+            let q = ord2[(j + 1) % nn]
+            ok = cs[p].1 != cs[q].1 && ks[p] != ks[q]
+            j += 1
+        }
+        let j = 0u64
+        while ok && j < nn {
+            let item = cs[ord2[j]]
+            let cf = item.0
+            let is_fwd = item.1
+            if is_fwd {
+                // The solid lies on the side of decreasing angle.
+                let item2 = cs[ord2[(j + nn - 1) % nn]]
+                let cg = item2.0
+                // Join the corners at a, where this face starts and the other ends, then those at b.
+                bob.mesh.fuse(mut parent, cf, cv[cg].1.to_u64())
+                bob.mesh.fuse(mut parent, cv[cf].1.to_u64(), cg)
+            }
+            j += 1
+        }
+    }
+}
+
+@inline(never)
+pub fn cleanup(mut m: bob.mesh.Mesh) {
+    let (lo, hi) = m.bbox()
+    cleanup_at(mut m, hi.sub(lo).len())
+}
+
+fn cleanup_at(mut m: bob.mesh.Mesh, diag: f64) {
+    if !(diag > 0.0) || !diag.is_finite() {
+        return
+    }
+    // Relative to the part's size only: an absolute floor here (1e-7 for anything under
+    // a metre) welded and spliced genuinely distinct vertices of millimetre-scale parts.
+    let eps = 1e-7 * diag
+    bob.mesh.weld(mut m, eps)
+    // After a weld every two vertices are more than eps apart, and
+    // fix_tjunctions only threads existing vertices into edges, so a second
+    // weld would change nothing.
+    fix_tjunctions(mut m, eps)
+}
+
+/// Takes the corners out of `m` that are none: on the line between their neighbours, to 2 eps, or no
+/// farther than 8 eps from one of these, with only the two faces on each side of it. Both of those could cut one off as an ear, and four
+/// triangles would then meet in one edge. Their vertices stay, unused; gives whether there are any.
+@inline(never)
+fn drop_flat(mut m: bob.mesh.Mesh, eps: f64) -> bool {
+    // How many corners each vertex is, and the first: its face, and those before and after it.
+    // Then the other face, in place of the corner before, which that face has after.
+    let seen: Vec<[u32; 4]> = bob.math.filled(m.verts.len(), [0u32; 4])
+    let two: Vec<u32> = Vec.new()
+    // The faces that go through a corner twice.
+    let again: Vec<u32> = Vec.new()
+    let fi = 0u32
+    for f in m.faces {
+        let a = if f.is_empty() { 0u32 } else { f[f.len() - 1] }
+        let j = 0u64
+        while j < f.len() {
+            let v = f[j]
+            j += 1
+            let c = f[if j < f.len() { j } else { 0 }]
+            let s = seen[v.to_u64()]
+            if s[0] != 0 && s[if s[0] == 2u32 { 2u64 } else { 1u64 }] == fi {
+                again.push(fi)
+            }
+            if s[0] == 0 {
+                seen[v.to_u64()] = [1, fi, a, c]
+            } else if s[0] == 1 && a == s[3] && c == s[2] && a != c {
+                seen[v.to_u64()] = [2, s[1], fi, c]
+                two.push(v)
+            } else {
+                seen[v.to_u64()] = [3, fi, 0, 0]
+            }
+            a = v
+        }
+        fi += 1
+    }
+    let near = eps * eps * 64.0
+    let some = false
+    for v in two {
+        let s = seen[v.to_u64()]
+        let p = m.faces[s[1].to_u64()]
+        let q = m.faces[s[2].to_u64()]
+        if s[0] != 2 || p.len() < 3 || q.len() < 3 || p.len() + q.len() < 7 {
+            continue
+        }
+        // As these are now, without those taken out.
+        let i = 0u64
+        while i + 1 < p.len() && p[i] != v {
+            i += 1
+        }
+        let a = around(p, i + p.len() - 1)
+        let c = around(p, i + 1)
+        if bob.flat.along(m.verts[a.to_u64()], m.verts[c.to_u64()], m.verts[v.to_u64()], eps * 2.0) >= 0.0 || next_to(m, a, v, near) || next_to(m, c, v, near) {
+            let k = 1u64
+            while k < 3 {
+                let fk = s[k].to_u64()
+                let flen = m.faces[fk].len()
+                let n = 0u64
+                let j = 0u64
+                while j < flen {
+                    let x = m.faces[fk][j]
+                    m.faces[fk][n] = x
+                    if x != v {
+                        n = n + 1
+                    }
+                    j += 1
+                }
+                m.faces[fk].truncate(n)
+                k += 1
+            }
+            some = true
+        }
+    }
+    // A small loop of a face, that starts and ends in one corner, is a face of its own.
+    for i in again {
+        let idx = i.to_u64()
+        let f = m.faces[idx].clone()
+        m.faces[idx].clear()
+        // From the end of a longer side on, which is in no such loop.
+        let k = 1u64
+        while k < f.len() && next_to(m, f[k - 1], f[k], near) {
+            k += 1
+        }
+        let g: Vec<u32> = Vec.new()
+        let j = 0u64
+        while j < f.len() {
+            let v = around(f, k + j)
+            j += 1
+            // Back to where it was here last, if all since then is near.
+            let ii = g.len()
+            while ii > 0 && next_to(m, g[ii - 1], v, near) {
+                ii -= 1
+                if g[ii] == v {
+                    let own: Vec<u32> = bob.math.room(g.len() - ii)
+                    let oi = ii
+                    while oi < g.len() {
+                        own.push(g[oi])
+                        oi += 1
+                    }
+                    m.faces.push(own)
+                    g.truncate(ii)
+                    some = true
+                    break
+                }
+            }
+            g.push(v)
+        }
+        m.faces[idx] = g
+    }
+    if some {
+        // Without triangles that lay on the other face.
+        drop_small(mut m)
+    }
+    some
+}
+
+/// Takes the faces away that have fewer than three corners left.
+@inline(never)
+fn drop_small(mut m: bob.mesh.Mesh) {
+    for f in move std.mem.take(mut m.faces) {
+        if f.len() >= 3 {
+            m.faces.push(move f)
+        }
+    }
+}
+
+/// Whether the square of the way from vertex a to b is at most `near`.
+@inline(never)
+fn next_to(m: bob.mesh.Mesh, a: u32, b: u32, near: f64) -> bool {
+    m.verts[a.to_u64()].sub(m.verts[b.to_u64()]).len2() <= near
+}
+
+/// The corner i of face f, counted on from the last to the first.
+@inline(never)
+fn around(f: Vec<u32>, i: u64) -> u32 {
+    f[if i < f.len() { i } else { i - f.len() }]
+}
+
+/// Inserts every vertex that lies on the interior of a face edge into that edge.
+/// Appends to `cand` the vertices of cell `k` other than `ia` and `ib` inside the box lo..hi, in the
+/// reverse of the order in which they were put in.
+/// Out of line so the box stays in registers through the loop.
+fn near_box(grid: bob.mesh.PGrid, k: (i64, i64, i64), verts: Vec<bob.math.V3>, ia: u32, ib: u32, lo: bob.math.V3, hi: bob.math.V3, mut cand: Vec<u32>) {
+    let c = grid.first(k)
+    while c != std.u32.MAX {
+        let nxt = grid.next(c)
+        let vi = nxt.0
+        c = nxt.1
+        let p = verts[vi.to_u64()]
+        if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z || vi == ia || vi == ib {
+            continue
+        }
+        // Not one of another cell in the same bucket.
+        if grid.key(p) == k {
+            cand.push(vi)
+        }
+    }
+}
+
+pub fn fix_tjunctions(mut m: bob.mesh.Mesh, eps: f64) {
+    thread_edges(mut m, eps, .None)
+}
+
+/// The part of `t` where a + t d is within `far` of cell k of size h.
+@inline(never)
+fn passes(a: f64, d: f64, k: i64, h: f64, far: f64, t: (f64, f64)) -> (f64, f64) {
+    if d.abs() < 1e-150 {
+        return t
+    }
+    let lo = k.to_f64() * h - a
+    let (u, v) = ((lo - far) / d, (lo + h + far) / d)
+    (bob.math.fmax(t.0, bob.math.fmin(u, v)), bob.math.fmin(t.1, bob.math.fmax(u, v)))
+}
+
+/// The work of fix_tjunctions. With `skip`, not on the edges in it, which is sorted, nor on
+/// those that run once each way.
+@inline(never)
+fn thread_edges(mut m: bob.mesh.Mesh, eps: f64, skip: Option<Vec<u64>>) {
+    let n = m.verts.len()
+    if n == 0 {
+        return
+    }
+    // Cell size: about the mean edge length, so an edge spans few cells.
+    let total = 0.0
+    // Corners in face order; corner c's edge runs from its vertex to the next.
+    let ends: Vec<(u32, u32)> = Vec.new()
+    for f in m.faces {
+        let k = f.len()
+        let i = 0u64
+        while i < k {
+            let a = f[i]
+            let b = f[if i + 1 < k { i + 1 } else { 0 }]
+            total += m.verts[b.to_u64()].sub(m.verts[a.to_u64()]).len()
+            ends.push((a, b))
+            i += 1
+        }
+    }
+    let h0 = bob.math.fmax(total / bob.math.fmax(ends.len().to_f64(), 1.0), eps * 16.0)
+    let h = h0
+    // Long diagonals of a triangulated cap can put hundreds of rim points
+    // in one cell. Bound the cell size without making long edges span too many.
+    if n > 1024 {
+        let (lo, hi) = m.bbox()
+        h = bob.math.fmin(h, bob.math.fmax(bob.math.fmax(eps * 16.0, h * 0.125), hi.sub(lo).len() * 2.0 / n.to_f64().sqrt()))
+    }
+    let grid = bob.mesh.PGrid.with_capacity(h, n / 2)
+    let i = n
+    while i > 0 {
+        i -= 1
+        grid.insert(m.verts[i], i.to_u32())
+    }
+    let verts = m.verts
+    // Both directions of an edge see the same candidate vertices, so the
+    // corners are grouped by undirected edge and the grid is searched once.
+    let keys: Vec<u64> = Vec.new()
+    for (a, b) in ends {
+        keys.push(bob.math.pkey(std.num.min(a, b), std.num.max(a, b)))
+    }
+    let nc = keys.len()
+    let ord = bob.math.sort_order(keys)
+    // Hits of corner c, in order along the edge: from where in hitv, and how many.
+    let at: Vec<(u32, u32)> = bob.math.filled(nc, (0u32, 0u32))
+    let hitv: Vec<u32> = Vec.new()
+    let cand: Vec<u32> = Vec.new()
+    let hits: Vec<u32> = Vec.new()
+    let ks: Vec<u64> = Vec.new()
+    let r = 0u64
+    while r < nc {
+        let key = keys[ord[r]]
+        let re = r + 1
+        while re < nc && keys[ord[re]] == key {
+            re += 1
+        }
+        let skip_it = false
+        if skip is .Some(sv) {
+            if re - r == 1 {
+                skip_it = sorted_has(sv, key)
+            } else {
+                skip_it = re - r == 2 && ends[ord[r]].0 == ends[ord[r + 1]].1
+            }
+        }
+        if skip_it {
+            r = re
+            continue
+        }
+        let shared = false
+        let q = r
+        while q < re {
+            let c = ord[q]
+            let ia = ends[c].0
+            let ib = ends[c].1
+            let a = verts[ia.to_u64()]
+            let b = verts[ib.to_u64()]
+            let d = b.sub(a)
+            let l2 = d.len2()
+            // The search box is the same both ways unless a coordinate is NaN.
+            let finite = a.dot(b) == a.dot(b)
+            if l2 > eps * eps && !(shared && finite) {
+                cand.clear()
+                let lo = a.min(b).sub(bob.math.V3.splat(eps))
+                let hi = a.max(b).add(bob.math.V3.splat(eps))
+                // A hit lies within 2 eps of the segment, so inside its box grown by
+                // 3 eps (the extra eps covers rounding); cheaper than the projection.
+                let flo = a.min(b).sub(bob.math.V3.splat(eps * 3.0))
+                let fhi = a.max(b).add(bob.math.V3.splat(eps * 3.0))
+                let k0 = grid.key(lo)
+                let k1 = grid.key(hi)
+                let x0 = k0.0
+                let y0 = k0.1
+                let z0 = k0.2
+                let x1 = k1.0
+                let y1 = k1.1
+                let z1 = k1.2
+                let cells = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+                if cells <= 4096 {
+                    // Only the cells along the edge: of those with this x and y, the ones at the
+                    // heights where the edge passes, with room for the hits beside it.
+                    let far = eps * 4.0
+                    let all: (f64, f64) = (0.0, 1.0)
+                    let x = x0
+                    while x <= x1 {
+                        let tx = if cells > 8 { passes(a.x, d.x, x, h, far, all) } else { all }
+                        let y = y0
+                        let end_y = y1
+                        if cells > 8 {
+                            let u = a.y + d.y * tx.0
+                            let v = a.y + d.y * tx.1
+                            y = std.num.max(y0, bob.mesh.PGrid.along(bob.math.fmin(u, v) - far, h))
+                            end_y = std.num.min(y1, bob.mesh.PGrid.along(bob.math.fmax(u, v) + far, h))
+                        }
+                        while y <= end_y {
+                            let z = z0
+                            let last = z1
+                            if cells > 8 {
+                                let tt = passes(a.y, d.y, y, h, far, tx)
+                                let t0 = tt.0
+                                let t1 = tt.1
+                                let p0 = a.z + d.z * t0
+                                let qz = a.z + d.z * t1
+                                z = std.num.max(z0, bob.mesh.PGrid.along(bob.math.fmin(p0, qz) - far, h))
+                                last = if t0 > t1 { z - 1 } else { std.num.min(z1, bob.mesh.PGrid.along(bob.math.fmax(p0, qz) + far, h)) }
+                            }
+                            while z <= last {
+                                near_box(grid, (x, y, z), verts, ia, ib, flo, fhi, mut cand)
+                                z += 1
+                            }
+                            y += 1
+                        }
+                        x += 1
+                    }
+                } else {
+                    let vi = 0u32
+                    while vi < n.to_u32() {
+                        if vi != ia && vi != ib {
+                            cand.push(vi)
+                        }
+                        vi += 1
+                    }
+                }
+                shared = finite
+            }
+            if l2 > eps * eps {
+                hits.clear()
+                ks.clear()
+                for vi in cand {
+                    let p = verts[vi.to_u64()]
+                    let t = p.sub(a).dot(d) / l2
+                    if t > 1e-9 && t < 1.0 - 1e-9 {
+                        let proj = a.add(d.mul(t))
+                        // Of a triangle as small as that only the longest side gets a corner: with
+                        // one in each it would go round twice, and twice as often in the next step.
+                        let h2 = proj.sub(p).len2()
+                        if h2 <= eps * eps * 4.0 && h2 < l2 * bob.math.fmin(t * (2.0 - t), 1.0 - t * t) {
+                            hits.push(vi)
+                            ks.push(bob.math.fkey(t))
+                        }
+                    }
+                }
+                at[c] = (hitv.len().to_u32(), hits.len().to_u32())
+                if !hits.is_empty() {
+                    let ordh = bob.math.sort_order(ks)
+                    for idx in ordh {
+                        hitv.push(hits[idx])
+                    }
+                }
+            }
+            q += 1
+        }
+        r = re
+    }
+    let new_faces: Vec<Vec<u32>> = bob.math.room(m.faces.len())
+    let c = 0u64
+    // The last face each vertex was seen in, to tell a face that repeats one.
+    let seen: Vec<u32> = bob.math.filled32(n, 0u32)
+    let turn = 0u32
+    for f in move std.mem.take(mut m.faces) {
+        let k = f.len()
+        turn = turn + 1
+        let plain = k >= 3
+        for v in f {
+            plain = plain && seen[v.to_u64()] != turn && at[c].1 == 0
+            seen[v.to_u64()] = turn
+            c += 1
+        }
+        if plain {
+            // Nothing to insert; what follows only changes a face that repeats a vertex.
+            new_faces.push(f)
+            continue
+        }
+        c = c - k
+        let nf: Vec<u32> = bob.math.room(k + 2)
+        for v in f {
+            nf.push(v)
+            let from = at[c].0
+            let n_hits = at[c].1
+            let hh = from
+            while hh < from + n_hits {
+                let vv = hitv[hh.to_u64()]
+                if nf[nf.len() - 1] != vv {
+                    nf.push(vv)
+                }
+                hh += 1
+            }
+            c += 1
+        }
+        turn = turn + 1
+        let plain2 = nf.len() >= 3
+        for v in nf {
+            plain2 = plain2 && seen[v.to_u64()] != turn
+            seen[v.to_u64()] = turn
+        }
+        if plain2 {
+            new_faces.push(nf)
+            continue
+        }
+        bob.mesh.drop_spikes(mut nf)
+        // A weld can also close a sliver along part of its length: the face then runs
+        // out and back along the same edges, which pair with the faces beside the
+        // sliver as well. Cut the loop off at the innermost such pair until none is left.
+        loop {
+            let k2 = nf.len()
+            let cut = (0u64, k2)
+            let i = 0u64
+            while i < k2 {
+                let j = i + 1
+                while j < k2 {
+                    if j - i < cut.1 - cut.0 && nf[j] == nf[(i + 1) % k2] && nf[(j + 1) % k2] == nf[i] {
+                        cut = (i, j)
+                    }
+                    j += 1
+                }
+                i += 1
+            }
+            if cut.1 == k2 {
+                break
+            }
+            // The loop between the two edges becomes a face of its own (iota32 keeps the
+            // allocation out of line); the rest stays.
+            let ci = cut.0
+            let cj = cut.1
+            if cj - ci > 3 {
+                let a = bob.math.iota32((cj - ci - 1).to_u32())
+                let xi = 0u64
+                while xi < a.len() {
+                    a[xi] = nf[ci + 1 + a[xi].to_u64()]
+                    xi += 1
+                }
+                new_faces.push(a)
+            }
+            let d = cj - ci + 1
+            let t = ci
+            while t + d < k2 {
+                nf[t] = nf[t + d]
+                t += 1
+            }
+            nf.truncate(t)
+        }
+        if nf.len() >= 3 {
+            new_faces.push(nf)
+        }
+    }
+    m.faces = new_faces
+}
+
+/// Whether the boxes of up to 1024 parts, none with UVs, are all apart.
+@inline(never)
+fn all_apart(parts: Vec<bob.mesh.Mesh>) -> bool {
+    let boxes: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    for p in parts {
+        let (l, h) = p.bbox()
+        for (a, b) in boxes {
+            if boxes_overlap(l, h, a, b, 1e-6 * (1.0 + h.sub(l).len() + b.sub(a).len())) {
+                return false
+            }
+        }
+        if boxes.len() > 1023 || p.faces.is_empty() || !bob.mesh.Material.uv(p.mat.view()).is_empty() {
+            return false
+        }
+        boxes.push((l, h))
+    }
+    true
+}
+
+/// Union of many meshes, done as a balanced tree of pairwise unions. Parts that are all apart
+/// only go side by side: the boxes of groups of them could still overlap.
+pub fn union_all(move parts: Vec<bob.mesh.Mesh>) -> bob.mesh.Mesh {
+    if parts.is_empty() {
+        return bob.mesh.Mesh.new()
+    }
+    if parts.len() > 2 && all_apart(parts) {
+        let all = parts[0].clone()
+        let i = 1u64
+        while i < parts.len() {
+            all.append(parts[i].clone())
+            i += 1
+        }
+        return all
+    }
+    while parts.len() > 1 {
+        let next: Vec<bob.mesh.Mesh> = Vec.new()
+        parts.reverse()
+        while parts.try_pop() is .Some(a) {
+            let b_opt = parts.try_pop()
+            if b_opt is .Some(b) {
+                let r = boolean_in(move a, b, Op.Union)
+                next.push(r)
+            } else {
+                next.push(a)
+            }
+        }
+        parts = next
+    }
+    let .Some(out) = parts.try_pop() else { return bob.mesh.Mesh.new() }
+    out
+}
+
+fn op_byte(op: Op) -> u8 {
+    match op {
+        Op.Union => 0u8,
+        Op.Subtract => 1u8,
+        Op.Intersect => 2u8,
+    }
+}
+
+/// What `m` is after `steps`, with those whose tools are apart done in one: the order of two cuts, of
+/// two unions, and of any two that are apart makes no difference. .None if that saves nothing, if the
+/// result is not closed, or if a union did not join its tools, which has to be told apart.
+pub fn at_once(m: bob.mesh.Mesh, steps: Vec<(Op, Vec<bob.mesh.Mesh>, u64)>) -> Option<bob.mesh.Mesh> {
+    if steps.len() < 2 || !bob.mesh.is_watertight(m) {
+        return .None
+    }
+    // Each tool with the round it is in, and its box; what each round does.
+    let tools: Vec<(u64, u64, u64, bob.math.V3, bob.math.V3)> = Vec.new()
+    let ops: Vec<u8> = Vec.new()
+    let si = 0u64
+    while si < steps.len() {
+        let op = steps[si].0
+        let ts = steps[si].1
+        let ti = 0u64
+        while ti < ts.len() {
+            let t = ts[ti]
+            if op == Op.Union && !(bob.mesh.Material.uv(m.mat.view()).is_empty() && bob.mesh.Material.uv(t.mat.view()).is_empty()) {
+                return .None
+            }
+            let (l, h) = t.bbox()
+            // The first round it can join: past any of its own kind, and past others apart from it.
+            let to = ops.len()
+            let i = to
+            while i > 0 {
+                i -= 1
+                let apart_flag = true
+                for tool in tools {
+                    if tool.2 == i && boxes_overlap(l, h, tool.3, tool.4, 1e-6 * (1.0 + h.sub(l).len() + tool.4.sub(tool.3).len())) {
+                        apart_flag = false
+                        break
+                    }
+                }
+                if ops[i] == op_byte(op) {
+                    if apart_flag {
+                        to = i
+                    }
+                } else if !apart_flag {
+                    break
+                }
+            }
+            if to == ops.len() {
+                ops.push(op_byte(op))
+            }
+            tools.push((si, ti, to, l, h))
+            ti += 1
+        }
+        si += 1
+    }
+    if ops.len() >= steps.len() {
+        return .None
+    }
+    let r = m.clone()
+    let k = 0u64
+    while k < ops.len() {
+        let op = if ops[k] == op_byte(Op.Union) { Op.Union } else { Op.Subtract }
+        // A part in several pieces: a tool can join two of them while another one adds one.
+        if op == Op.Union && bob.mesh.shells(r) != 1 {
+            return .None
+        }
+        let closed = false
+        if r.faces.len() < 4096 {
+            let all = bob.mesh.Mesh.new()
+            for tool in tools {
+                if tool.2 == k {
+                    all.append(steps[tool.0].1[tool.1].clone())
+                }
+            }
+            // With `sides`: without, a face that a tool ends flush with would be cut by the planes
+            // of all the tools.
+            let flush = false
+            let o = boolean_regions(r, all, op, false, true, mut flush)
+            split_nonmanifold(mut o)
+            closed = bob.mesh.is_watertight(o)
+            if closed {
+                r = o
+            }
+        }
+        // One by one where that does not close, and where boolean_near takes them.
+        if !closed {
+            for tool in tools {
+                if tool.2 == k {
+                    r = boolean_in(move r, steps[tool.0].1[tool.1].clone(), op)
+                }
+            }
+            closed = bob.mesh.is_watertight(r)
+        }
+        if !closed || (op == Op.Union && bob.mesh.shells(r) != 1) {
+            return .None
+        }
+        k += 1
+    }
+    .Some(r)
+}
+
+// ------------------------------------------------------------ local booleans
+//
+// Each polygon is split only by the planes of the other solid's polygons that
+// actually cross it, then every fragment is classified as inside, outside or
+// on the other solid. This keeps fragments few, unlike a BSP whose infinite
+// planes slice faces far from the intersection curve.
+
+/// Point-in-solid with rays along +x, bucketed by a (y, z) grid.
+pub struct RayGrid {
+    tris: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)>,
+    lo: bob.math.V3,
+    cy: f64,
+    cz: f64,
+    /// Cells along y and z.
+    n: (u64, u64),
+    /// Triangles of cell c: idx[start[c]..start[c + 1]].
+    start: Vec<u64>,
+    idx: Vec<u32>,
+    off: (f64, f64),
+}
+
+/// How many of up to n cells to cut a side into, for a mean triangle to be in 8 of them at most;
+/// `r` is the side by the sum of the triangles' lengths.
+@inline(never)
+fn few(n: u64, r: f64, count: u64) -> u64 {
+    let most = 8.0 * r * count.to_f64()
+    // Without triangles that is not a number.
+    if most < n.to_f64() { std.num.max(most.to_u64(), 1u64) } else { n }
+}
+
+/// For points in the box lo..hi: only triangles that a ray along +x from there can meet.
+@inline(never)
+pub fn RayGrid.new(m: bob.mesh.Mesh, lo: bob.math.V3, hi: bob.math.V3) -> RayGrid {
+    let (mlo, mhi) = m.bbox()
+    let s = mhi.sub(mlo).max(bob.math.V3.splat(1e-9)).len()
+    let end = bob.math.v3(bob.math.fmax(hi.x, mhi.x), hi.y, hi.z)
+    let ts = tris_in(m, lo, end, s * 1e-6)
+    // Cells over what m fills of the box: a ray that misses m counts nothing in any cell.
+    RayGrid.of(ts, lo.max(mlo), hi.min(mhi), s)
+}
+
+/// Over triangles that cover the (y, z) box of lo..hi; `s` sizes the ray offset.
+fn RayGrid.of(move tris: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)>, lo: bob.math.V3, hi: bob.math.V3, s: f64) -> RayGrid {
+    // No ray meets a triangle that it runs along.
+    let i = 0u64
+    let k = 0u64
+    while i < tris.len() {
+        let (a, b, c) = tris[i]
+        if b.sub(a).cross(c.sub(a)).x.abs() >= 1e-300 {
+            tris[k] = (a, b, c)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    tris.truncate(k)
+    let n0 = 1u64
+    while n0 * n0 < tris.len() / 2 && n0 < 128 {
+        n0 += 1
+    }
+    let ext = hi.sub(lo).max(bob.math.V3.splat(1e-9))
+    // Fewer along an axis where the triangles are long: walls through all layers would be in
+    // each of them.
+    let sum = bob.math.V3.zero()
+    for t in tris {
+        // Up to 8 cells are never too many.
+        if n0 > 8 {
+            let bx = tri_box(t.0, t.1, t.2)
+            sum = sum.add(bx.1.sub(bx.0))
+        }
+    }
+    let n = (few(n0, ext.y / sum.y, tris.len()), few(n0, ext.z / sum.z, tris.len()))
+    let cy = ext.y / n.0.to_f64()
+    let cz = ext.z / n.1.to_f64()
+    let cells: Vec<((u64, u64, u64), (u64, u64, u64))> = bob.math.room(tris.len())
+    for t in tris {
+        let bx = tri_box(t.0, t.1, t.2)
+        let a = bx.0
+        let b = bx.1
+        let a_at = (cell_of(a.y, lo.y, cy, n.0), cell_of(a.z, lo.z, cz, n.1), 0u64)
+        let b_at = (cell_of(b.y, lo.y, cy, n.0), cell_of(b.z, lo.z, cz, n.1), 0u64)
+        cells.push((a_at, b_at))
+    }
+    let (start, idx) = buckets((n.0, n.1), n.0 * n.1, cells)
+    RayGrid { tris, lo, cy, cz, n, start, idx, off: (3.1415926e-10 * s, 2.7182818e-10 * s) }
+}
+
+pub fn RayGrid.inside(rg: RayGrid, p0: bob.math.V3) -> bool {
+    rg.laps(p0) % 2 != 0
+}
+
+/// Whether more of the surface goes around p0 the right way than inside out.
+fn RayGrid.wound(rg: RayGrid, p0: bob.math.V3) -> bool {
+    rg.laps(p0) > 0
+}
+
+/// How many triangles the ray from p0 leaves the solid through, less those it enters through.
+@inline(never)
+fn RayGrid.laps(rg: RayGrid, p0: bob.math.V3) -> i64 {
+    // Symbolic-ish perturbation keeps the ray off edges and vertices.
+    let p = bob.math.v3(p0.x, p0.y + rg.off.0, p0.z + rg.off.1)
+    let y = cell_of(p.y, rg.lo.y, rg.cy, rg.n.0)
+    let z = cell_of(p.z, rg.lo.z, rg.cz, rg.n.1)
+    let laps = 0i64
+    let cell = z * rg.n.0 + y
+    let k = rg.start[cell]
+    let end = rg.start[cell + 1]
+    while k < end {
+        let ti = rg.idx[k].to_u64()
+        k = k + 1
+        let tri = rg.tris[ti]
+        let a = tri.0
+        let b = tri.1
+        let c = tri.2
+        // 2D point in triangle in (y, z).
+        let d1 = (p.y - b.y) * (a.z - b.z) - (a.y - b.y) * (p.z - b.z)
+        let d2 = (p.y - c.y) * (b.z - c.z) - (b.y - c.y) * (p.z - c.z)
+        if d1 * d2 < 0.0 {
+            continue
+        }
+        let d3 = (p.y - a.y) * (c.z - a.z) - (c.y - a.y) * (p.z - a.z)
+        let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0
+        let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0
+        if neg && pos {
+            continue
+        }
+        // x of the triangle's plane at (y, z).
+        let nn = b.sub(a).cross(c.sub(a))
+        if nn.x.abs() < 1e-300 {
+            continue
+        }
+        let x = a.x - (nn.y * (p.y - a.y) + nn.z * (p.z - a.z)) / nn.x
+        if x > p.x {
+            laps = laps.wrapping_add(if nn.x > 0.0 { 1i64 } else { -1i64 })
+        }
+    }
+    laps
+}
+
+@inline(never)
+pub fn cell_of(v: f64, lo: f64, c: f64, n: u64) -> u64 {
+    // No floor: the cast below rounds down what is not negative.
+    let k = (v - lo) / c
+    if k < 0.0 {
+        0
+    } else if k >= n.to_f64() {
+        (n - (1))
+    } else {
+        k.to_u64()
+    }
+}
+
+const ON_NONE: u8 = 0;
+const ON_SAME: u8 = 1;
+const ON_OPP: u8 = 2;
+/// Not of split_local: a triangle that is half of a warped quad.
+const HALF: u8 = 3;
+
+/// Moves the polygons of `from` to the end of `to`.
+@inline(never)
+fn pour(move from: Vec<Poly>, mut to: Vec<Poly>) {
+    to.append_move(move from)
+}
+
+/// `split`, with a polygon in the plane counted as in front.
+@inline(never)
+fn cut(pl: Plane, move p: Poly, mut front: Vec<Poly>, mut back: Vec<Poly>, eps: f64) {
+    let cof: Vec<Poly> = Vec.new()
+    let cob: Vec<Poly> = Vec.new()
+    split(pl, p, mut cof, mut cob, mut front, mut back, eps)
+    pour(cof, mut front)
+    pour(cob, mut front)
+}
+
+/// Splits polygon p by the planes of every polygon in `others` that crosses
+/// it. Fragments coplanar with an overlapping polygon are cut to its outline
+/// and tagged ON_SAME or ON_OPP; split hands a fragment's tag on to its pieces.
+fn split_local(move p: Poly, others: Vec<u64>, all: [(Poly, u64)], eps: f64, seps: f64) -> Vec<Poly> {
+    p.tag = ON_NONE
+    // Each fragment with its box and the place of the one after it; a fragment's pieces take
+    // its place in the chain. One without corners is gone.
+    let pb = poly_box(p)
+    let frags: Vec<(Poly, (bob.math.V3, bob.math.V3), u64)> = [(p, pb, std.u64.MAX)]
+    for qi in others {
+        let q = all[qi].0
+        let pl = Plane { n: q.n, w: q.w }
+        let qb = poly_box(q)
+        let at = 0u64
+        while at != std.u64.MAX {
+            let i = at
+            let fb = frags[i].1
+            let more = frags[i].2
+            at = more
+            // Only fragments that actually cross q are cut by its plane.
+            if !may_cross(frags[i].0, fb, q, qb, eps) || frags[i].0.v.is_empty() {
+                continue
+            }
+            // Coplanar?
+            let maxd = 0.0
+            for v in frags[i].0.v {
+                let d = (pl.n.dot(v) - pl.w).abs()
+                if d > maxd {
+                    maxd = d
+                }
+            }
+            let flat = maxd <= eps
+            if flat && frags[i].0.tag != ON_NONE {
+                continue
+            }
+            let f = std.mem.replace(mut frags[i].0, Poly { v: Vec.new(), n: q.n, w: q.w, id: 0, tag: 0 })
+            let next: Vec<Poly> = Vec.new()
+            if flat {
+                // Cut f to q's outline with q's edge planes.
+                let k = q.v.len()
+                let rest: Vec<Poly> = [f]
+                let outside_parts: Vec<Poly> = Vec.new()
+                let e = 0u64
+                while e < k {
+                    let a = q.v[e]
+                    let b = q.v[(e + 1) % k]
+                    let en = b.sub(a).cross(q.n).norm() // outward edge normal
+                    let ep = Plane { n: en, w: en.dot(a) }
+                    let keep_in: Vec<Poly> = Vec.new()
+                    for r in move rest {
+                        // Degenerate (coplanar with the edge plane) pieces: treat as outside.
+                        cut(ep, r, mut outside_parts, mut keep_in, seps)
+                    }
+                    rest = keep_in
+                    e += 1
+                }
+                let same = if rest.is_empty() { ON_NONE } else if rest[0].n.dot(q.n) > 0.0 { ON_SAME } else { ON_OPP }
+                for ip in mut rest {
+                    ip.tag = same
+                }
+                pour(rest, mut next)
+                // Pieces of f, which is ON_NONE, so they are too.
+                pour(outside_parts, mut next)
+            } else {
+                let bk: Vec<Poly> = Vec.new()
+                cut(pl, f, mut next, mut bk, seps)
+                pour(bk, mut next)
+            }
+            let last = i
+            let first = true
+            for g in move next {
+                let gb = poly_box(g)
+                if first {
+                    frags[i].0 = g
+                    frags[i].1 = gb
+                    frags[i].2 = at
+                    first = false
+                } else {
+                    let j = frags.len()
+                    frags.push((g, gb, at))
+                    frags[last].2 = j
+                    last = j
+                }
+            }
+        }
+    }
+    let out: Vec<Poly> = bob.math.room(frags.len())
+    let at = 0u64
+    while at != std.u64.MAX {
+        let next_at = frags[at].2
+        if !frags[at].0.v.is_empty() {
+            out.push(std.mem.replace(mut frags[at].0, Poly { v: Vec.new(), n: bob.math.V3.zero(), w: 0.0, id: 0, tag: 0 }))
+        }
+        at = next_at
+    }
+    out
+}
+
+/// Whether all of a face is on one side of a plane, and how many of its corners are on it.
+fn poly_side(p: Poly, n: bob.math.V3, w: f64, eps: f64) -> (bool, u64) {
+    let front = false
+    let behind = false
+    let on = 0u64
+    for v in p.v {
+        let d = n.dot(v) - w
+        if d > eps {
+            front = true
+        } else if d < -eps {
+            behind = true
+        } else {
+            on = on + 1
+        }
+        if front && behind {
+            break
+        }
+    }
+    (front != behind, on)
+}
+
+/// Whether two convex polygons may cross: boxes overlap and each spans or
+/// touches the other's plane.
+@inline(never)
+fn may_cross(p: Poly, pb: (bob.math.V3, bob.math.V3), q: Poly, qb: (bob.math.V3, bob.math.V3), eps: f64) -> bool {
+    if !boxes_overlap(pb.0, pb.1, qb.0, qb.1, eps) {
+        return false
+    }
+    if poly_side(p, q.n, q.w, eps).0 {
+        return false
+    }
+    // q may touch p's plane along an edge (a vertex ring lying exactly in
+    // the plane); that edge still cuts p, so only reject strict separation.
+    let qs = poly_side(q, p.n, p.w, eps)
+    qs.1 >= 2 || !qs.0
+}
+
+fn centroid(p: Poly) -> bob.math.V3 {
+    // Area-weighted centroid of a convex polygon (robust for slivers).
+    let k = p.v.len()
+    let c = bob.math.V3.zero()
+    let aw = 0.0
+    let i = 1u64
+    while i + 1 < k {
+        let a = p.v[0]
+        let b = p.v[i]
+        let d = p.v[i + 1]
+        let ar = bob.math.tri_normal(a, b, d).len()
+        c = c.add(a.add(b).add(d).mul(ar / 3.0))
+        aw += ar
+        i += 1
+    }
+    if aw > 0.0 {
+        c.mul(1.0 / aw)
+    } else {
+        let s = bob.math.V3.zero()
+        for v in p.v {
+            s = s.add(v)
+        }
+        s.mul(1.0 / k.to_f64())
+    }
+}
+
+/// The boolean without a second try, however it comes out.
+pub fn boolean_once(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> bob.mesh.Mesh {
+    let r = boolean_local(a, b, op)
+    split_nonmanifold(mut r)
+    r
+}
+
+/// Exact local boolean.
+fn boolean_local(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op) -> bob.mesh.Mesh {
+    let flush = false
+    boolean_regions(a, b, op, false, false, mut flush)
+}
+
+fn boolean_regions(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op, relative: bool, sides: bool, mut flush: bool) -> bob.mesh.Mesh {
+    let (alo, ahi) = a.bbox()
+    let (blo, bhi) = b.bbox()
+    let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len()
+    let rays = RayGrid.new(a, blo, bhi)
+    let polys = local_polys(a, b, op, rays, scale, relative, sides, mut flush)
+    let r = from_polys(polys, a.mat, a.smooth, 0.0, Vec.new())
+    r.pivot = a.pivot.clone()
+    r
+}
+
+/// A grid over those of the boxes i..end that meet lo..hi, and which boxes those are.
+@inline(never)
+fn reach(boxes: Vec<(bob.math.V3, bob.math.V3)>, i: u64, end: u64, lo: bob.math.V3, hi: bob.math.V3, pad: f64) -> (Grid, Vec<u32>) {
+    let ids: Vec<u32> = Vec.new()
+    let some: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    let cur = i
+    while cur < end {
+        let (a, b) = boxes[cur]
+        if boxes_overlap(a, b, lo, hi, pad) {
+            ids.push(cur.to_u32())
+            some.push((a, b))
+        }
+        cur += 1
+    }
+    (Grid.new(some), ids)
+}
+
+/// The faces of the local boolean, with `ray_a` for points inside a. Sets `flush` where faces or edges
+/// of both lie on one another.
+fn local_polys(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: Op, ray_a: RayGrid, scale: f64, relative: bool, sides: bool, mut flush: bool) -> Vec<Poly> {
+    // The parts' own size, without the metre that `scale` adds: with that floor every
+    // tolerance is proportionally coarser on small parts, so at 1e-3 scale a real 1e-9
+    // overlap between two boxes sat exactly at the coincidence threshold and the
+    // boolean left them unjoined (fuzz seed 1450).
+    let size = bob.math.fmax(scale - 1.0, 1e-12)
+    let eps = 1e-9 * size
+    let tol = if relative { 1e-8 * size } else { eps * 10.0 }
+    let pad = 1e-7 * size
+    // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
+    // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
+    let seps = EPS * bob.math.fmin(1.0, size)
+    // merge_fragments looks the polygons up by id.
+    let (ps, na, boxes) = both(a, b)
+    // a's vertices may be those of a much larger mesh.
+    let (abox, bbox) = (a.bbox(), b.bbox())
+    let ray_b = RayGrid.new(b, abox.0, abox.1)
+    let out: Vec<Poly> = Vec.new()
+    let near: Vec<u32> = Vec.new()
+    let crossing: Vec<u64> = Vec.new()
+    // A's faces against B, then B's against A. Coplanar parts are owned by A's side.
+    for of_b in [false, true] {
+        let (i, end, olo, oend) = if of_b { (na, ps.len(), 0u64, na) } else { (0u64, na, na, ps.len()) }
+        let (ray, (lo, hi)) = if of_b { (ray_a.clone(), abox) } else { (ray_b.clone(), bbox) }
+        let keep_out = if of_b { op == Op.Union } else { op != Op.Intersect }
+        let keep_same = !of_b && op != Op.Subtract
+        let keep_opp = !of_b && op == Op.Subtract
+        let flip = of_b && op == Op.Subtract
+        let (blo, bhi) = if of_b { bbox } else { abox }
+        let reach_res = reach(boxes, olo, oend, blo, bhi, pad)
+        let grid = reach_res.0
+        let ids = reach_res.1
+        while i < end {
+            let p = ps[i].0
+            let pbx = boxes[i]
+            i += 1
+            // A face out of reach of the other solid's box is outside it.
+            let far = !boxes_overlap(pbx.0, pbx.1, lo, hi, pad)
+            near.clear()
+            if !far {
+                grid.candidates(pbx.0, pbx.1, pad, mut near)
+                // Only the planes that may cut this face need to be in source order.
+                let kept: Vec<u32> = bob.math.room(near.len())
+                let ni = 0u64
+                while ni < near.len() {
+                    let jj = ids[near[ni].to_u64()].to_u64()
+                    let q = ps[jj].0
+                    if may_cross(p, pbx, q, boxes[jj], eps) {
+                        kept.push(near[ni])
+                    }
+                    ni += 1
+                }
+                near = kept
+                if near.len() > 1 {
+                    bob.math.sort_dedup_u32(mut near)
+                }
+            }
+            crossing.clear()
+            for j in near {
+                let jj = ids[j.to_u64()].to_u64()
+                crossing.push(jj)
+            }
+            if crossing.is_empty() {
+                // Whole polygon: merge_fragments puts it in.
+                if (!far && ray.inside(centroid(p))) != keep_out {
+                    out.push(Poly { v: Vec.new(), n: p.n, w: p.w, id: p.id, tag: if flip { ON_OPP } else { ON_NONE } })
+                }
+                continue
+            }
+            let parts: Vec<Poly> = Vec.new()
+            if face_region(p, crossing, ps, keep_out, keep_same, keep_opp, ray, eps, tol, sides, mut flush) is .Some(polys) {
+                for v in move polys {
+                    parts.push(Poly { v, n: p.n, w: p.w, id: std.u32.MAX, tag: ON_NONE })
+                }
+            } else {
+                let raw = split_local(p.clone(), crossing, ps, eps, seps)
+                for f in move raw {
+                    let keep = match f.tag {
+                        ON_SAME => keep_same,
+                        ON_OPP => keep_opp,
+                        _ => ray.inside(centroid(f)) != keep_out,
+                    }
+                    if keep {
+                        parts.push(f)
+                    }
+                }
+            }
+            if flip {
+                for f in mut parts {
+                    f.flip()
+                }
+            }
+            pour(parts, mut out)
+        }
+    }
+    merge_fragments(out, mut ps, true)
+}
+
+/// Puts in `out`, in order, the boxes that meet lo..hi grown by `pad`.
+@inline(never)
+pub fn Grid.query(mut g: Grid, lo: bob.math.V3, hi: bob.math.V3, pad: f64, mut out: Vec<u32>) {
+    Grid.candidates(mut g, lo, hi, pad, mut out)
+    bob.math.sort_dedup_u32(mut out)
+}
+
+/// The first box, in cell order, of the cells that meet lo..hi for which `f` holds, or std.u64.MAX.
+pub fn Grid.first(g: Grid, lo: bob.math.V3, hi: bob.math.V3, f: u64 -> bool) -> u64 {
+    let c0 = g.coord(lo)
+    let c1 = g.coord(hi)
+    let x0 = c0.0
+    let y0 = c0.1
+    let z0 = c0.2
+    let x1 = c1.0
+    let y1 = c1.1
+    let z1 = c1.2
+    let z = z0
+    while z <= z1 {
+        let y = y0
+        while y <= y1 {
+            let c = (z * g.n.1 + y) * g.n.0 + x0
+            let k = g.start[c]
+            let end = g.start[c + (x1 - x0) + 1]
+            while k < end {
+                let i = g.idx[k].to_u64()
+                if f(i) {
+                    return i
+                }
+                k += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    std.u64.MAX
+}
+
+/// The same boxes once each, in cell order.
+@inline(never)
+pub fn Grid.candidates(mut g: Grid, lo: bob.math.V3, hi: bob.math.V3, pad: f64, mut out: Vec<u32>) {
+    out.clear()
+    if g.turn == std.u32.MAX {
+        g.turn = 0
+        g.seen = bob.math.filled32(g.boxes.len(), 0u32)
+    }
+    g.turn = g.turn + 1
+    if !boxes_overlap(lo, hi, g.lo, g.lo.add(g.size), pad) {
+        return
+    }
+    let low = lo.sub(bob.math.V3.splat(pad))
+    let (x0, y0, z0) = g.coord(low)
+    let (x1, y1, z1) = g.coord(hi.add(bob.math.V3.splat(pad)))
+    let n = g.n
+    let z = z0
+    while z <= z1 {
+        let y = y0
+        while y <= y1 {
+            let c = (z * n.1 + y) * n.0 + x0
+            // The cells of a row follow one another in the list.
+            let k = g.start[c]
+            let end = g.start[c + (x1 - x0) + 1]
+            while k < end {
+                let i = g.idx[k]
+                k += 1
+                // A box in several cells is looked at once.
+                if g.seen[i.to_u64()] == g.turn {
+                    continue
+                }
+                g.seen[i.to_u64()] = g.turn
+                let (a, b) = g.boxes[i.to_u64()]
+                if a.x - pad <= hi.x && b.x >= low.x && a.y - pad <= hi.y && b.y >= low.y && a.z - pad <= hi.z && b.z >= low.z {
+                    out.push(i)
+                }
+            }
+            y += 1
+        }
+        z += 1
+    }
+}
+
+@inline(never)
+fn pt_in_convex(c: bob.math.V3, v: Vec<bob.math.V3>, n: bob.math.V3, tol: f64) -> bool {
+    let k = v.len()
+    let i = 0u64
+    while i < k {
+        let a = v[i]
+        let b = v[(i + 1) % k]
+        let en = b.sub(a).cross(n)
+        let l = en.len()
+        if l > 0.0 && en.dot(c.sub(a)) / l > tol {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline(never)
+fn face_kept(c: bob.math.V3, caps: Vec<u64>, all: [(Poly, u64)], np: bob.math.V3, keep_same: bool, keep_opp: bool, ray: RayGrid, keep_outside: bool, eps: f64) -> bool {
+    for ci in caps {
+        let q = all[ci].0
+        if pt_in_convex(c, q.v, q.n, 0.0) {
+            return if q.n.dot(np) > 0.0 { keep_same } else { keep_opp }
+        }
+    }
+    ray.inside(c.add(np.mul(eps * 2.0))) != keep_outside
+}
+
+/// Region of convex face `p` that lies outside (or inside) the other solid,
+/// built straight from the cross-section segments of the crossing faces.
+/// .None when the configuration is degenerate (coplanar faces, segments along
+/// p's edges unless `sides`, unmatched loops): the caller then falls back to plane splitting.
+fn face_region(p: Poly, crossing: Vec<u64>, all: [(Poly, u64)], keep_outside: bool, keep_same: bool, keep_opp: bool, ray: RayGrid, eps: f64, tol: f64, sides: bool, mut flush: bool) -> Option<Vec<Vec<bob.math.V3>>> {
+    let np = p.n
+    let k = p.v.len()
+    // Outward edge normals of p (in its plane).
+    let en: Vec<(bob.math.V3, f64)> = Vec.new()
+    let i = 0u64
+    while i < k {
+        let a = p.v[i]
+        let b = p.v[(i + 1) % k]
+        let n = b.sub(a).cross(np).norm_in()
+        en.push((n, n.dot(a)))
+        i += 1
+    }
+    let segs: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    let ins: Vec<Vec<(f64, bob.math.V3)>> = Vec.new()
+    {
+        let ii = 0u64
+        while ii < k {
+            ins.push(Vec.new())
+            ii += 1
+        }
+    }
+    let cands: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    let cover: Option<bool> = .None
+    let caps: Vec<u64> = Vec.new()
+    for qi in crossing {
+        let q = all[qi].0
+        let m = q.v.len()
+        let ds: Vec<f64> = bob.math.room(m)
+        let any_off = false
+        for v in q.v {
+            let d = np.dot(v) - p.w
+            if d.abs() > eps {
+                any_off = true
+            }
+            ds.push(d)
+        }
+        if !any_off {
+            // Coplanar: q's edges bound the overlap, whose fate is fixed.
+            let same = q.n.dot(np) > 0.0
+            let keep = if same { keep_same } else { keep_opp }
+            caps.push(qi)
+            if pt_in_convex(centroid(p), q.v, np, tol) {
+                cover = .Some(keep)
+            }
+            // Directed so that the kept side is on the left.
+            let fwd = same == keep
+            let j = 0u64
+            while j < m {
+                let a = q.v[j]
+                let b = q.v[(j + 1) % m]
+                cands.push(if fwd { (a, b) } else { (b, a) })
+                j += 1
+            }
+            continue
+        }
+        // Perturb p's plane upward: on-plane vertices count as below.
+        let pts: Vec<bob.math.V3> = Vec.new()
+        let j = 0u64
+        while j < m {
+            let da = ds[j]
+            let db = ds[(j + 1) % m]
+            let a_up = da > eps
+            let b_up = db > eps
+            if a_up != b_up {
+                let below = if a_up { (j + 1) % m } else { j }
+                let pt = if ds[below].abs() <= eps {
+                    q.v[below]
+                } else {
+                    let t = da / (da - db)
+                    q.v[j].lerp(q.v[(j + 1) % m], t)
+                }
+                pts.push(pt)
+            }
+            j += 1
+        }
+        let n = pts.len()
+        if n != 2 {
+            continue
+        }
+        let s0 = pts[0]
+        let s1 = pts[1]
+        let dir = q.n.cross(np)
+        let dir = if keep_outside { dir } else { dir.neg() }
+        cands.push(if s1.sub(s0).dot(dir) < 0.0 { (s1, s0) } else { (s0, s1) })
+    }
+    let along: Vec<(bob.math.V3, bob.math.V3)> = Vec.new()
+    for c in cands {
+        let s0 = c.0
+        let s1 = c.1
+        // Clip to p.
+        let t0 = 0.0
+        let t1 = 1.0
+        let dv = s1.sub(s0)
+        let e = 0u64
+        let empty = false
+        while e < k {
+            let n = en[e].0
+            let w = en[e].1
+            let f0 = n.dot(s0) - w
+            let fd = n.dot(dv)
+            if fd.abs() < 1e-300 {
+                if f0 > tol {
+                    empty = true
+                    break
+                }
+            } else {
+                let t = -f0 / fd
+                if fd > 0.0 {
+                    if t < t1 {
+                        t1 = t
+                    }
+                } else if t > t0 {
+                    t0 = t
+                }
+            }
+            e += 1
+        }
+        if empty || t1 - t0 <= 0.0 {
+            continue
+        }
+        let a = s0.add(dv.mul(t0))
+        let b = s0.add(dv.mul(t1))
+        if b.sub(a).len() <= tol {
+            continue
+        }
+        // Endpoints on p's boundary split its edges.
+        let runs = false
+        let e = 0u64
+        while e < k {
+            let n = en[e].0
+            let w = en[e].1
+            let ea = p.v[e]
+            let eb = p.v[if e + 1 < k { e + 1 } else { 0 }]
+            let on = true
+            let q0 = a
+            let q1 = b
+            let qi = 0u64
+            while qi < 2 {
+                let q = if qi == 0 { q0 } else { q1 }
+                if (n.dot(q) - w).abs() <= tol {
+                    let l2 = eb.sub(ea).len2()
+                    let t = q.sub(ea).dot(eb.sub(ea)) / l2
+                    // With `sides`, not on the edges that go on in line with this one.
+                    if !sides || t * (1.0 - t) * l2 > -tol * l2.sqrt() {
+                        ins[e].push((t, q))
+                    }
+                } else {
+                    on = false
+                }
+                qi += 1
+            }
+            runs = runs || on // segment runs along p's edge
+            e += 1
+        }
+        if runs {
+            along.push((a, b))
+        } else {
+            segs.push((a, b))
+        }
+    }
+    flush = flush || !along.is_empty() || !caps.is_empty()
+    let found: Option<Vec<Vec<bob.math.V3>>> = .None
+    if !along.is_empty() && !sides {
+        found = .None
+    } else if segs.is_empty() {
+        let keep = match cover {
+            .Some(cv) => if !sides { cv } else { face_kept(centroid(p), caps, all, np, keep_same, keep_opp, ray, keep_outside, eps) },
+            .None => face_kept(centroid(p), caps, all, np, keep_same, keep_opp, ray, keep_outside, eps),
+        }
+        if keep {
+            let one: Vec<Vec<bob.math.V3>> = Vec.new()
+            one.push(p.v.clone())
+            found = .Some(one)
+        } else {
+            found = .Some(Vec.new())
+        }
+    } else {
+        // Directed edges: kept pieces of p's boundary, plus the segments.
+        let edges: Vec<(bob.math.V3, bob.math.V3)> = segs
+        // With `sides`, whether the piece before was kept; .None after a point where that may change.
+        let last: Option<bool> = .None
+        let e = 0u64
+        while e < k {
+            let a = p.v[e]
+            let b = p.v[(e + 1) % k]
+            {
+                let l0 = ins[e]
+                let ks: Vec<u64> = bob.math.room(l0.len())
+                for x in l0 {
+                    ks.push(bob.math.fkey(x.0))
+                }
+                let ord = bob.math.sort_order(ks)
+                let s: Vec<(f64, bob.math.V3)> = bob.math.room(l0.len())
+                for oi in ord {
+                    s.push(l0[oi])
+                }
+                ins[e] = s
+            }
+            let l = ins[e]
+            let prev = a
+            let idx = 0u64
+            let done = false
+            while !done {
+                let nxt = if idx < l.len() { l[idx].1 } else { b }
+                if idx >= l.len() {
+                    done = true
+                }
+                idx += 1
+                if nxt.sub(prev).len() <= tol {
+                    last = if done { last } else { .None }
+                    continue
+                }
+                let mid = prev.add(nxt).mul(0.5)
+                // Where segments run along p's edge, those that run its way keep it.
+                let way: f64 = 0.0
+                for (s, t) in along {
+                    let d = t.sub(s)
+                    if mid.sub(s).cross(d).len2() <= tol * tol * d.len2() && mid.sub(s).dot(mid.sub(t)) < 0.0 {
+                        way = way + if d.dot(b.sub(a)) > 0.0 { 1.0f64 } else { -1.0f64 }
+                    }
+                }
+                let keep = if way != 0.0 {
+                    way > 0.0
+                } else if last is .Some(kv) {
+                    kv
+                } else if sides {
+                    face_kept(mid.sub(en[e].0.mul(tol * 2.0)), caps, all, np, keep_same, keep_opp, ray, keep_outside, eps)
+                } else {
+                    ray.inside(mid) != keep_outside
+                }
+                if keep {
+                    edges.push((prev, nxt))
+                }
+                last = if sides && done { .Some(keep) } else { .None }
+                prev = nxt
+            }
+            e += 1
+        }
+        found = chain_region(edges, np, eps, tol, true)
+    }
+    found
+}
+
+@inline(never)
+fn chain_id(v: bob.math.V3, few: bool, tol: f64, mut pts: Vec<bob.math.V3>, mut grid: bob.mesh.PGrid) -> u32 {
+    if !few {
+        return grid.join(v, tol, mut pts)
+    }
+    let i = 0u64
+    let found = false
+    while i < pts.len() {
+        if pts[i].sub(v).len2() <= tol * tol {
+            found = true
+            break
+        }
+        i += 1
+    }
+    let idx = if found {
+        i
+    } else {
+        let n = pts.len()
+        pts.push(v)
+        n
+    }
+    idx.to_u32()
+}
+
+/// The loops that the directed edges of a face's kept region make, welded at `tol`, as
+/// triangulated or convex polygons. With `pinch`, loops may touch themselves or each other at
+/// points.
+@inline(never)
+fn chain_region(move edges: Vec<(bob.math.V3, bob.math.V3)>, np: bob.math.V3, eps: f64, tol: f64, pinch: bool) -> Option<Vec<Vec<bob.math.V3>>> {
+    // Weld endpoints and chain loops.
+    let pts: Vec<bob.math.V3> = Vec.new()
+    let few = pinch && edges.len() < 64
+    let grid = bob.mesh.PGrid.for_weld(tol, if few { 0 } else { edges.len() })
+    let ks: Vec<u64> = Vec.new()
+    for (a, b) in edges {
+        let ia = chain_id(a, few, tol, mut pts, mut grid)
+        let ib = chain_id(b, few, tol, mut pts, mut grid)
+        if ia != ib {
+            ks.push(bob.math.pkey(ia, ib))
+        }
+    }
+    // Coplanar boundaries can repeat a crossing segment (drop duplicates) or
+    // oppose it (both cancel).
+    bob.math.sort_dedup(mut ks)
+    let de: Vec<(u32, u32)> = Vec.new()
+    for k in ks {
+        let rev = (k << 32) | (k >> 32)
+        if !sorted_has(ks, rev) {
+            de.push(((k >> 32).to_u32(), (k & 0xffff_ffff).to_u32()))
+        }
+    }
+    if pinch {
+        part_pinches(mut de, mut pts, np)
+    }
+    let nv = pts.len()
+    let next: Vec<u32> = bob.math.filled32(nv, std.u32.MAX)
+    let indeg: Vec<u64> = bob.math.filled(nv, 0u64)
+    let simple = true
+    for (a, b) in de {
+        simple = simple && next[a.to_u64()] == std.u32.MAX
+        next[a.to_u64()] = b
+        indeg[b.to_u64()] = indeg[b.to_u64()] + 1
+    }
+    for (a, _) in de {
+        simple = simple && indeg[a.to_u64()] == 1
+    }
+    let loops_opt = if simple { walk_loops(de, next, pts) } else { Option<Vec<Vec<bob.math.V3>>>.None }
+    let .Some(loops) = loops_opt else { return .None }
+    if loops.len() == 1 && loops[0].len() >= 3 {
+        let (d, convex) = lone_loop(loops[0], np)
+        if d > 0.5 && convex {
+            return .Some(loops)
+        }
+    }
+    triangulate_loops(loops, np, eps)
+}
+
+/// Gives each edge into a point that several leave a copy of the point of its own, with the
+/// edge out that bounds the same corner of the region at the left of the edges.
+@inline(never)
+fn part_pinches(mut de: Vec<(u32, u32)>, mut pts: Vec<bob.math.V3>, n: bob.math.V3) {
+    let leave: Vec<u32> = bob.math.filled32(pts.len(), 0u32)
+    for e in de {
+        leave[e.0.to_u64()] = leave[e.0.to_u64()] + 1
+    }
+    let i = 0u64
+    while i < de.len() {
+        let (a, v) = de[i]
+        i += 1
+        if leave[v.to_u64()] < 2 {
+            continue
+        }
+        let p = pts[v.to_u64()]
+        let u = pts[a.to_u64()].sub(p)
+        let best = 0.0
+        let out = 0u64
+        let outs = 0u64
+        let j = 0u64
+        while j < de.len() {
+            let (from, to) = de[j]
+            if from == v {
+                // Grows with the angle from the edge out to the one in.
+                let d = pts[to.to_u64()].sub(p)
+                let c = d.dot(u) / (d.len() * u.len())
+                let t = if n.dot(d.cross(u)) > 0.0 { 1.0 - c } else { 3.0 + c }
+                if outs == 0 || t < best {
+                    best = t
+                    out = j
+                }
+                outs = outs + 1
+            }
+            j += 1
+        }
+        if outs > 1 {
+            let c = pts.len().to_u32()
+            pts.push(p)
+            de[out].0 = c
+            de[i - 1].1 = c
+        }
+    }
+}
+
+/// The loops that following `next` from the start of each edge makes, as points of `pts`; .None
+/// if a walk runs off its end or comes back to a point it did not start at.
+@inline(never)
+fn walk_loops(edges: Vec<(u32, u32)>, next: Vec<u32>, pts: Vec<bob.math.V3>) -> Option<Vec<Vec<bob.math.V3>>> {
+    let used: Vec<bool> = bob.math.filled(pts.len(), false)
+    let loops: Vec<Vec<bob.math.V3>> = Vec.new()
+    for (a, _) in edges {
+        if used[a.to_u64()] {
+            continue
+        }
+        let start = a
+        let l: Vec<bob.math.V3> = Vec.new()
+        let cur = start
+        loop {
+            if cur == std.u32.MAX || used[cur.to_u64()] {
+                return .None
+            }
+            used[cur.to_u64()] = true
+            l.push(pts[cur.to_u64()])
+            cur = next[cur.to_u64()]
+            if cur == start {
+                break
+            }
+        }
+        loops.push(l)
+    }
+    .Some(loops)
+}
+
+/// A lone loop as a face: the dot of its normal with `n`, and whether it is convex.
+@inline(never)
+fn lone_loop(l: Vec<bob.math.V3>, n: bob.math.V3) -> (f64, bool) {
+    let (ln, convex) = ring_shape(l)
+    (ln.dot(n), convex)
+}

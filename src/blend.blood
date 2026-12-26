@@ -1,0 +1,292 @@
+// smooth_add, smooth_cut and smooth_intersect: two parts become one with a round where they meet.
+//
+// Both are distance fields on a grid: how far each sample is from the nearest triangle, counted
+// below 0 inside. The polynomial smooth minimum of the two (Quilez) is the new part's field, and
+// remesh's Surface Net makes the mesh. Each of its points then moves to where the planes that the
+// samples around it see meet, as in dual contouring, so that edges stay sharp.
+
+namespace bob.blend
+
+/// The sample below p.
+@inline(never)
+fn sample(p: bob.math.V3, step: [u64; 3]) -> u32 {
+    (p.x.to_u64() + p.y.to_u64() * step[1] + p.z.to_u64() * step[2]).to_u32()
+}
+
+/// Where sample i is.
+@inline(never)
+fn place(i: u64, step: [u64; 3]) -> bob.math.V3 {
+    // In 32 bits, which the samples fit in: dividing takes a third of the time.
+    let ii = i.to_u32()
+    let r = std.num.max(step[1].to_u32(), 1u32)
+    let l = std.num.max(step[2].to_u32(), 1u32)
+    let z = ii / l
+    let rem = ii % l
+    bob.ops.grid_point((rem % r).to_u64(), (rem / r).to_u64(), z.to_u64())
+}
+
+/// How far each sample is from a part's surface, up to some band, in voxels and below 0 inside; the
+/// triangle that is nearest, and all triangles.
+struct Field {
+    dist: Vec<f64>,
+    near: Vec<u32>,
+    ts: Vec<(bob.math.V3, bob.math.V3, bob.math.V3)>,
+}
+
+/// How far p is from the triangle nearest to sample i, which is at s: below 0 as at s, unless its
+/// plane is between the two.
+@inline(never)
+fn Field.seen(f: Field, i: u64, s: bob.math.V3, p: bob.math.V3) -> f64 {
+    let d = f.dist[i]
+    if f.near[i] != std.u32.MAX {
+        let t = f.ts[f.near[i].to_u64()]
+        let n = t.1.sub(t.0).cross(t.2.sub(t.0))
+        let over = n.dot(p.sub(t.0)) * n.dot(s.sub(t.0)) < 0.0
+        let below = d < 0.0
+        let dd = bob.lang.point_tri_dist(p, t.0, t.1, t.2)
+        if below != over {
+            -dd
+        } else {
+            dd
+        }
+    } else {
+        d
+    }
+}
+
+/// The way in which it grows at sample i, which is at s.
+@inline(never)
+fn Field.slope(f: Field, i: u64, s: bob.math.V3) -> bob.math.V3 {
+    let g = bob.math.V3.zero()
+    let j = 0u64
+    while j < 3 {
+        let e = bob.math.AXES[j]
+        g = g.add(e.mul((f.seen(i, s, s.add(e.mul(1e-4))) - f.dist[i]) * 1e4))
+        j = j + 1
+    }
+    g
+}
+
+/// The field of m, at each sample no further than `dist` has it. Samples are `o` + (x, y, z) h.
+@inline(never)
+fn field(m: bob.mesh.Mesh, o: bob.math.V3, h: f64, dims: [u64; 3], step: [u64; 3], dist_in: Vec<f64>) -> Field {
+    let dist = dist_in.clone()
+    let n = step[2] * dims[2]
+    let mm = m.dup()
+    let vi = 0u64
+    while vi < mm.verts.len() {
+        mm.verts[vi] = mm.verts[vi].sub(o).mul(1.0 / h)
+        vi = vi + 1
+    }
+    let ts = bob.csg.tri_list(mm)
+    let votes = bob.math.filled(n, 0u8)
+    let cuts = bob.math.filled(n, 1.0)
+    let a = 0u64
+    while a < 3 {
+        let _ = bob.ops.voxel_sweep(ts, dims, step, a, mut votes, mut cuts)
+        a = a + 1
+    }
+    // Each sample's nearest triangle: first those by the corners and the middle of each, then by way
+    // of the samples around it for as long as that finds a nearer one.
+    let near = bob.math.filled32(n, std.u32.MAX)
+    // The triangle each was last put in the queue with.
+    let tried = bob.math.filled32(n, std.u32.MAX)
+    let queue: Vec<(u32, u32)> = Vec.new()
+    let jj = 0u64
+    while jj < ts.len() {
+        let t = ts[jj]
+        let ps = [t.0, t.1, t.2, t.0.add(t.1).add(t.2).mul(1.0 / 3.0)]
+        let i = 0u64
+        while i < 4 {
+            queue.push((sample(ps[i], step), jj.to_u32()))
+            i = i + 1
+        }
+        jj = jj + 1
+    }
+    // Each round: the samples to try, and with which triangle.
+    while !queue.is_empty() {
+        let more: Vec<(u32, u32)> = Vec.new()
+        let qi = 0u64
+        while qi < queue.len() {
+            let item = queue[qi]
+            let i = item.0.to_u64()
+            let j = item.1.to_u64()
+            let t = ts[j]
+            let d = bob.lang.point_tri_dist(place(i, step), t.0, t.1, t.2)
+            if d >= dist[i] - 1e-9 {
+                qi = qi + 1
+                continue
+            }
+            dist[i] = d
+            near[i] = j.to_u32()
+            let k = 0u64
+            while k < 6 {
+                let s = step[k / 2]
+                // Around the grid's edge the next row is a place as good as another. A step makes d no
+                // more than 1 less.
+                let q = if k % 2 == 0 { i + s } else { i.wrapping_sub(s) }
+                if q < n && near[q] != j.to_u32() && dist[q] > d - 1.0 && tried[q] != j.to_u32() {
+                    tried[q] = j.to_u32()
+                    more.push((q.to_u32(), j.to_u32()))
+                }
+                k = k + 1
+            }
+            qi = qi + 1
+        }
+        queue.clear()
+        for item in more {
+            queue.push(item)
+        }
+    }
+    let i = 0u64
+    while i < n {
+        if votes[i] > 1 {
+            dist[i] = -dist[i]
+        }
+        i = i + 1
+    }
+    Field { dist, near, ts }
+}
+
+/// The new field where those of the two are p and q, and how much of the way each grows is in it; `k`
+/// voxels of difference are blended.
+@inline(never)
+fn blended(op: u8, k: f64, p: f64, q: f64) -> (f64, f64, f64) {
+    let pp = if op == 0 { p } else { -p }
+    let qq = if op == 2 { -q } else { q }
+    let g = bob.math.fmax(k - (pp - qq).abs(), 0.0) / (k * 2.0)
+    let d = bob.math.fmin(pp, qq) - g * g * k
+    let u = if pp < qq { 1.0 - g } else { g }
+    let v = if pp < qq { g } else { 1.0 - g }
+    (if op == 0 { d } else { -d }, u, if op == 1 { -v } else { v })
+}
+
+/// From a sample where the two fields are x and y and grow by e and f: the way from the place `t` beside
+/// it to the new surface.
+@inline(never)
+fn way_out(op: u8, k: f64, x: f64, y: f64, s: [bob.math.V3; 3], t: bob.math.V3) -> bob.math.V3 {
+    let b = blended(op, k, x + s[0].dot(t), y + s[1].dot(t))
+    let g = s[0].mul(b.1).add(s[1].mul(b.2))
+    g.mul(-b.0 / bob.math.fmax(g.len2(), 0.01))
+}
+
+/// a joined with b (`op` 0), without b (1) or where both are (2), rounded where they meet by about
+/// `r`, from samples `size` apart (0: by itself). Warns of a size too fine.
+@inline(never)
+pub fn blend(a: bob.mesh.Mesh, b: bob.mesh.Mesh, op: u8, r: f64, size: f64, mut warn: Vec<str>) -> Result<bob.mesh.Mesh, str> {
+    if !(r > 0.0 && r.is_finite() && size >= 0.0 && size.is_finite()) || a.faces.is_empty() || b.faces.is_empty() {
+        return .Err(bob.text.fail("smooth: needs two parts, a radius above 0 and a voxel_size from 0 on"));
+    }
+    let bl = a.bbox();
+    let lo = bl.0;
+    let hi = bl.1;
+    if op == 0 {
+        let bh = b.bbox();
+        lo = lo.min(bh.0);
+        hi = hi.max(bh.1);
+    }
+    // The round reaches r / 2 beyond the parts, and what of b counts 2 r beyond a.
+    let far = r * if op == 0 { 0.5 } else { 2.0 };
+    let long = hi.sub(lo).max_comp() + far * 2.0;
+    let h = if size > 0.0 { bob.ops.voxel(size, long, mut warn) } else { bob.math.clamp(r * 0.4, long / 60.0, long / 25.0) };
+    let k = r * 2.0 / h;
+    let pad = bob.math.V3.splat(far + h * 2.0);
+    let lo = lo.sub(pad);
+    let hi = hi.add(pad);
+    let bb = b.clone();
+    if op > 0 {
+        // The rest of b may be large.
+        let p = lo.add(bob.math.V3.splat(h));
+        let q = hi.sub(bob.math.V3.splat(h));
+        let l: Vec<(f64, f64)> = Vec.new();
+        let i = 0u64;
+        while i < 4 {
+            let x = if i == 1 || i == 2 { q.x } else { p.x };
+            let y = if i > 1 { q.y } else { p.y };
+            l.push((x, y));
+            i = i + 1;
+        }
+        let tool = bob.mesh.extrude2d(l, p.z, q.z);
+        bb = bob.csg.boolean(b, tool, bob.csg.Op.Intersect);
+    }
+    let s = hi.sub(lo);
+    let dims = [count_of(s.x, h), count_of(s.y, h), count_of(s.z, h)];
+    let step = [1u64, dims[0], dims[0] * dims[1]];
+    // Off the places where parts often have corners.
+    let o = lo.sub(bob.math.vf(0.713, 0.727, 0.739).mul(h));
+    let n = step[2] * dims[2];
+    let dist_a: Vec<f64> = bob.math.filled(n, k + 2.0);
+    let fa = field(a, o, h, dims, step, dist_a);
+    // Far from a only the place of b itself counts.
+    let most: Vec<f64> = bob.math.filled(n, k + 2.0);
+    let mi = 0u64;
+    while mi < n {
+        most[mi] = if fa.dist[mi].abs() < most[mi] { most[mi] } else { 2.0 };
+        mi = mi + 1;
+    }
+    let fb = field(bb, o, h, dims, step, most);
+    let votes: Vec<u8> = bob.math.filled(n, 0u8);
+    let dist: Vec<f64> = bob.math.filled(n, 0.0);
+    // How the two grow at each sample near the surface, and the way to the surface.
+    let zero3 = [bob.math.V3.zero(), bob.math.V3.zero(), bob.math.V3.zero()];
+    let slope: Vec<[bob.math.V3; 3]> = bob.math.filled(n, zero3);
+    let i = 0u64;
+    while i < n {
+        let x = fa.dist[i];
+        let y = fb.dist[i];
+        let d = blended(op, k, x, y).0;
+        votes[i] = if d < 0.0 { 3u8 } else { 0u8 };
+        dist[i] = bob.math.fmax(d.abs(), 1e-9);
+        if d.abs() < 1.3 {
+            let s = place(i, step);
+            let c = [fa.slope(i, s), fb.slope(i, s), bob.math.V3.zero()];
+            let j = 0u64;
+            while j < 2 {
+                c[2] = c[2].add(way_out(op, k, x, y, c, c[2]));
+                j = j + 1;
+            }
+            slope[i] = c;
+        }
+        i = i + 1;
+    }
+    let ok = bob.ops.separate_cells(step, mut votes, dist);
+    let out = bob.ops.surface_net(dims, step, votes, dist, 0.01);
+    let vi = 0u64;
+    while vi < out.verts.len() {
+        let v = out.verts[vi];
+        let c = sample(v, step).to_u64();
+        let from = place(c, step);
+        // Each corner of the cell: its number, its place and how little it counts.
+        let cs: Vec<(u64, bob.math.V3, f64)> = bob.math.filled(8, (0u64, from, 1.0));
+        let j = 0u64;
+        while j < 8 {
+            let x = j & 1;
+            let y = (j >> 1) & 1;
+            let z = (j >> 2) & 1;
+            let ci = c + x + y * step[1] + z * step[2];
+            let s = from.add(bob.ops.grid_point(x, y, z));
+            cs[j] = (ci, s, 1.0 + 4.0 * v.sub(s).sub(slope[ci][2]).len2());
+            j = j + 1;
+        }
+        let p = v;
+        let pull = 0.8;
+        let j = 0u64;
+        while j < 96 {
+            let item = cs[j & 7];
+            p = p.add(way_out(op, k, fa.dist[item.0], fb.dist[item.0], slope[item.0], p.sub(item.1)).mul(pull / item.2));
+            pull = pull * 0.98;
+            j = j + 1;
+        }
+        out.verts[vi] = o.add((p.max(from.add(bob.math.V3.splat(0.01))).min(from.add(bob.math.V3.splat(0.99)))).mul(h));
+        vi = vi + 1;
+    }
+    if !ok || out.faces.is_empty() || !bob.mesh.is_watertight(out) {
+        return .Err(bob.text.fail("smooth: nothing is left, or too thin for this voxel_size"));
+    }
+    out.look_of(a);
+    .Ok(out)
+}
+
+fn count_of(d: f64, h: f64) -> u64 {
+    (d / h).ceil().to_u64() + 3
+}

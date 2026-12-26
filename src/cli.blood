@@ -1,0 +1,2364 @@
+// The command line: `bob eval`, `bob render`, `bob check` and the rest.
+
+namespace bob.cli
+
+const VERSION: str = "1.3.1"
+const PROJECT_URL: str = "https://github.com/Bndrwe/bob"
+
+struct Opts {
+    json: bool,
+    outs: Vec<str>,
+    /// `--format glb|stl|obj`: the type written by `--out`, whatever its name ends in.
+    format: str,
+    renders: Vec<str>,
+    scene: bool,
+    /// `--visibility`: report per-part visible pixels in the JSON output.
+    visibility: bool,
+    spp: u64,
+    size: (u64, u64),
+    script: str,
+    quiet: bool,
+    frames: u64,
+    fps: u64,
+    /// `--json` with every field at full precision, as before compact output.
+    full: bool,
+    preview: bool,
+    fast: bool,
+    /// Strict validation rejects self-crossing outlines and discarded parts.
+    strict: bool,
+    /// Every script named; more than one, `--out-dir`, `--ext` or `--variant` runs a batch.
+    scripts: Vec<str>,
+    /// `--set name=value`: replaces the value of the script's first top-level `name = ...`.
+    sets: Vec<str>,
+    /// `--variant "a=1;b=2"`: one more run of each script, with these sets.
+    variants: Vec<str>,
+    out_dir: str,
+    exts: Vec<str>,
+    /// `--from UNIT`, `--to UNIT`: what the numbers of a mesh file given as a script are in, and
+    /// what they become; "" for what the file says, and for no change.
+    units: [str; 2],
+}
+
+/// ASCII lowercase of a byte.
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+/// Whether `path` ends with `suffix`, ignoring ASCII case.
+@inline(never)
+fn ends_with_ci(path: str, suffix: str) -> bool {
+    let n = suffix.len()
+    if path.len() < n {
+        return false
+    }
+    let off = path.len() - n
+    let i = 0u64
+    while i < n {
+        if ascii_lower(path.byte(off + i)) != ascii_lower(suffix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The formats that Bob reads, those that only load() has first, and writes.
+const READS: str = "stl obj ply off 3mf glb gltf"
+const WRITES: str = "stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg"
+
+/// Which of `list` the name of a file ends in, or `u64.MAX`.
+@inline(never)
+fn kind(path: str, list: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 46u8 {
+        i -= 1
+    }
+    if i == 0 {
+        std.u64.MAX
+    } else {
+        let ext = path[i..path.len()].clone()
+        bob.text.which(bob.text.lower(ext), list)
+    }
+}
+
+/// `reading PATH: ERROR` or `writing PATH: ERROR`.
+@inline(never)
+fn io_failed(what: str, path: str, e: std.sys.IoError) -> str {
+    bob.text.cat4(what.clone(), path.clone(), ": ", std.sys.IoKind.message(e.kind))
+}
+
+/// Writes to standard output. A failed write ends the program with the message `print!` gives.
+@inline(never)
+fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        ()
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+/// `say`, taking the text: the one drop is here rather than at every call.
+@inline(never)
+fn say_s(s: str) needs { std.sys.Stdio } {
+    say(s)
+}
+
+/// Prints `s` and a newline.
+@inline(never)
+fn say_line(s: str) needs { std.sys.Stdio } {
+    say_s(bob.text.cat2(s.clone(), "\n"))
+}
+
+/// Writes `error: ` and the message to standard error, as `eprintln!` would.
+@inline(never)
+fn complain(e: str) needs { std.sys.Stdio } {
+    complain_as("error: ", e)
+}
+
+/// Writes a prefixed line to standard error.
+@inline(never)
+fn complain_as(pre: str, e: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(bob.text.cat2(pre.clone(), e.clone()))
+}
+
+/// Writes the JSON line of an error, with `tag` first; an empty one has been written before.
+@inline(never)
+fn say_error(tag: str, e: str) needs { std.sys.Stdio } {
+    if !e.is_empty() {
+        say_s(bob.text.cat5("{", tag.clone(), "\"ok\":false,\"error\":", bob.text.quoted(e, true), "}\n"))
+    }
+}
+
+fn usage() -> str {
+    // The two command lines that start the cli section.
+    let cli = bob.lang.spec_text("cli")
+    let n = match bob.text.find(cli, "\n ", 0) {
+        .Some(i) => i,
+        .None => cli.len(),
+    }
+    bob.text.cat2("bob: 3D modeling and path tracing from a script; `bob spec` gives the language.", cli[4..n].clone())
+}
+
+fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> {
+    let o = Opts {
+        json: false,
+        outs: Vec.new(),
+        format: "",
+        renders: Vec.new(),
+        scene: false,
+        visibility: false,
+        spp: 0,
+        size: (0u64, 0u64),
+        script: bob.text.st("-"),
+        quiet: false,
+        frames: 0,
+        fps: 0,
+        full: false,
+        preview: false,
+        fast: false,
+        strict: true,
+        scripts: Vec.new(),
+        sets: Vec.new(),
+        variants: Vec.new(),
+        out_dir: "",
+        exts: Vec.new(),
+        units: ["", ""],
+    }
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        let k = bob.text.which(a, "--json --full --preview --fast --quiet -q --scene --visibility --strict --no-strict --out -o --draw --render --set --from --to --variant --ext --format --out-dir --spp --frames --fps --size")
+        // From --out on they have a value.
+        let v = ""
+        if k >= 10 && k < 25 {
+            i += 1
+            if i >= args.len() {
+                return .Err(bob.text.cat2(a.clone(), " needs a value"))
+            }
+            v = bob.text.st(args[i])
+        }
+        if k == 0 {
+            o.json = true
+        } else if k == 1 {
+            o.json = true
+            o.full = true
+        } else if k == 2 {
+            o.preview = true
+        } else if k == 3 {
+            o.fast = true
+        } else if k == 4 || k == 5 {
+            o.quiet = true
+        } else if k == 6 {
+            o.scene = true
+        } else if k == 7 {
+            o.visibility = true
+        } else if k == 8 || k == 9 {
+            o.strict = k == 8
+        } else if k >= 10 && k <= 12 {
+            if ends_with_ci(v, ".png") || ends_with_ci(v, ".gif") || ends_with_ci(v, ".y4m") {
+                bob.lang.once(mut o.renders, v)
+            } else {
+                o.outs.push(v)
+            }
+        } else if k == 13 {
+            // A PNG by one of these names would not open. Others, as f.png.tmp, are fine.
+            let j = v.len()
+            while j > 0 && v.byte(j - 1) != 46u8 {
+                j -= 1
+            }
+            if bob.text.among(v[j..v.len()], "jpg jpeg webp exr hdr tif tiff bmp avif mp4 mov webm mkv avi JPG MP4") {
+                return .Err(bob.text.cat2("--render writes .png, .gif or .y4m (for a video: ffmpeg -i f.y4m f.mp4), not ", v.clone()))
+            }
+            bob.lang.once(mut o.renders, v)
+        } else if k == 14 {
+            o.sets.push(v)
+        } else if k == 15 {
+            o.units[0] = v
+        } else if k == 16 {
+            o.units[1] = v
+        } else if k == 17 {
+            o.variants.push(v)
+        } else if k == 18 {
+            let from = if v.len() > 0 && v.byte(0) == 46u8 { 1u64 } else { 0u64 }
+            bob.lang.once(mut o.exts, v[from..v.len()].clone())
+        } else if k == 19 {
+            if bob.text.which(v, WRITES) > 99 {
+                return .Err(bob.text.cat5("--format expects one of ", WRITES.clone(), ", not '", v.clone(), "'"))
+            }
+            o.format = v
+        } else if k == 20 {
+            o.out_dir = v
+        } else if k >= 21 && k <= 23 {
+            let n = match bob.text.parse_usize(v) {
+                .Some(n) => n,
+                .None => return .Err(bob.text.cat2(a.clone(), " needs a number")),
+            }
+            if n == 0 && k > 21 {
+                return .Err(bob.text.cat2(a.clone(), " must be at least 1"))
+            }
+            if k == 21 {
+                o.spp = n
+            } else if k == 22 {
+                o.frames = n
+            } else {
+                o.fps = n
+            }
+        } else if k == 24 {
+            let at = match bob.text.find(v, "x", 0) {
+                .Some(at) => at,
+                .None => v.len(),
+            }
+            let w = match bob.text.parse_usize(v[0..at]) {
+                .Some(w) => w,
+                .None => return .Err(bob.text.st("bad --size")),
+            }
+            let h = if at < v.len() {
+                match bob.text.parse_usize(v[at + 1..v.len()]) {
+                    .Some(h) => h,
+                    .None => return .Err(bob.text.st("bad --size")),
+                }
+            } else {
+                w
+            }
+            o.size = (w, h)
+        } else {
+            if a.starts_with("--") {
+                return .Err(bob.text.cat2("unknown option ", a.clone()))
+            }
+            o.script = bob.text.st(a)
+            o.scripts.push(bob.text.st(a))
+        }
+        i += 1
+    }
+    .Ok(o)
+}
+
+/// The bytes read from `path` as text.
+@inline(never)
+fn utf8(path: str, b: Vec<u8>) -> Result<str, str> {
+    let s: Result<str, std.Malformed> = try { std.text.from_utf8(b)? }
+    match s {
+        .Ok(text) => .Ok(text),
+        .Err(_) => .Err(bob.text.cat3("reading ", path.clone(), ": stream did not contain valid UTF-8")),
+    }
+}
+
+/// The script at `path`. One for a mesh file adds its parts.
+@inline(never)
+fn read_script(path: str, units: [str; 2]) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if kind(path, READS) < 99 {
+        let q = if bob.text.has(path, "\"") { "'" } else { "\"" }
+        let s = bob.text.cat5("load(", q.clone(), path.clone(), q.clone(), ",parts=true")
+        if !units[0].is_empty() {
+            bob.text.put3(mut s, ",from=\"", units[0].clone(), "\"")
+        }
+        if !units[1].is_empty() {
+            bob.text.put3(mut s, ",to=\"", units[1].clone(), "\"")
+        }
+        bob.text.put1(mut s, ")")
+        .Ok(s)
+    } else if path == "-" {
+        let b = std.bytes.Bytes.new()
+        let r: Result<(), std.sys.IoError> = try {
+            while std.sys.Stdio.read_in(mut b)? > 0 {}
+        }
+        match r {
+            .Ok(_) => (),
+            .Err(e) => return .Err(bob.text.cat2("reading stdin: ", std.text.show(e))),
+        }
+        utf8("stdin", b.into_vec())
+    } else {
+        utf8(path, read_bytes("reading ", path)?)
+    }
+}
+
+/// A number for JSON: a non-finite one is written as null.
+@derive(Copy)
+struct Jn {
+    x: f64,
+}
+
+impl bob.text.Piece for Jn {
+    @inline(never)
+    fn put_to(a: Self, mut out: str) {
+        if a.x.is_finite() {
+            bob.text.put1(mut out, a.x)
+        } else {
+            bob.text.put1(mut out, "null")
+        }
+    }
+}
+
+/// A number for JSON: exact with `.1`, else 4 significant digits written as briefly as they
+/// read back, and nearly zero as 0; a non-finite number is null.
+@derive(Copy)
+struct G {
+    x: f64,
+    full: bool,
+}
+
+impl bob.text.Piece for G {
+    @inline(never)
+    fn put_to(g: Self, mut out: str) {
+        let x = g.x
+        let a = x.abs()
+        if g.full || !(a < 1e15) {
+            bob.text.put1(mut out, Jn { x: x })
+            return
+        }
+        if a < 1e-9 {
+            bob.text.put1(mut out, "0")
+            return
+        }
+        let y = a
+        let d: u64 = 3
+        while y >= 10.0 && d > 0 {
+            y = y / 10.0
+            d -= 1
+        }
+        while y < 1.0 && d < 15 {
+            y = y * 10.0
+            d += 1
+        }
+        // Without the zeros at its end.
+        let s = bob.text.cat1(bob.text.fixed(x, d))
+        let n = s.len()
+        while d > 0 && n > 0 && s.byte(n - 1) == 48u8 {
+            n -= 1
+        }
+        let end = if n > 0 && s.byte(n - 1) == 46u8 { n - 1 } else { n }
+        bob.text.put1(mut out, s[0..end].clone())
+    }
+}
+
+/// `[x,y,z]`, exact with `full`.
+@inline(never)
+fn jv(p: bob.math.V3, full: bool) -> str {
+    bob.text.cat7("[", G { x: p.x, full: full }, ",", G { x: p.y, full: full }, ",", G { x: p.z, full: full }, "]")
+}
+
+fn find_part(sc: bob.lang.Scene, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < sc.parts.len() {
+        if sc.parts[i].0 == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A part's checks as JSON and as a text line. Compact JSON leaves out what is plain
+/// (vertex and triangle counts, area, the default material, one component, genus 0, zero leak
+/// counts); `full` keeps every field, exact.
+fn part_json(name: str, m: bob.mesh.Mesh, r: bob.mesh.Report, full: bool, file: bool) -> (str, str) {
+    // A script warns of an empty part itself.
+    let tight = r.watertight && !(file && m.faces.is_empty())
+    let (lo, hi) = m.bbox()
+    let json = bob.text.cat5(bob.text.quoted(name, true), ":{\"faces\":", r.faces, ",\"watertight\":", tight)
+    if full || r.shells != 1 {
+        bob.text.put2(mut json, ",\"components\":", r.shells)
+    }
+    if full || r.genus != 0 {
+        bob.text.put2(mut json, ",\"genus\":", r.genus)
+    }
+    bob.text.put6(mut json, ",\"volume\":", G { x: r.volume, full: full }, ",\"bbox_min\":", jv(lo, full), ",\"bbox_max\":", jv(hi, full))
+    if full {
+        bob.text.put6(mut json, ",\"verts\":", r.verts, ",\"tris\":", r.tris, ",\"surface_area\":", G { x: r.area, full: true })
+    }
+    if full || m.mat.view().name != "default" {
+        bob.text.put2(mut json, ",\"material\":", bob.text.quoted(m.mat.view().name, true))
+    }
+    if full || !tight {
+        bob.text.put4(mut json, ",\"boundary_edges\":", r.boundary_edges, ",\"non_manifold_edges\":", r.nonmanifold_edges)
+    }
+    if !tight {
+        bob.text.put2(mut json, ",\"open_at\":", jv(r.open_at, full))
+    }
+    bob.text.put1(mut json, "}")
+    let text = bob.text.cat29("- ", name.clone(), ": V=", r.verts, " F=", r.faces, " WT=", if tight { "ok" } else { "NO" }, " NM=", r.nonmanifold_edges, " B=", r.boundary_edges, " g=", r.genus, " vol=", G { x: r.volume, full: false }, " bbox=[", bob.text.fixed(lo.x, 2), ",", bob.text.fixed(lo.y, 2), ",", bob.text.fixed(lo.z, 2), "]..[", bob.text.fixed(hi.x, 2), ",", bob.text.fixed(hi.y, 2), ",", bob.text.fixed(hi.z, 2), "]")
+    (json, text)
+}
+
+/// A part in the text report.
+struct Line {
+    name: str,
+    /// The length of the name's stem and its number, for a name like leaf_12.
+    num: Option<(u64, u64)>,
+    checks: str,
+    lo: bob.math.V3,
+    hi: bob.math.V3,
+}
+
+@inline(never)
+fn line_of(name: str, m: bob.mesh.Mesh, r: bob.mesh.Report) -> Line {
+    let (lo, hi) = m.bbox()
+    let checks = bob.text.cat4(": F=", r.faces, " WT=", if r.watertight { "ok" } else { "NO" })
+    if r.shells != 1 {
+        bob.text.put2(mut checks, " pieces=", r.shells)
+    }
+    if r.genus != 0 {
+        bob.text.put2(mut checks, " g=", r.genus)
+    }
+    if !r.watertight {
+        bob.text.put6(mut checks, " NM=", r.nonmanifold_edges, " B=", r.boundary_edges, " open_at=", jv(r.open_at, false))
+    }
+    bob.text.put3(mut checks, " vol=", G { x: r.volume, full: false }, " bbox=")
+    let k = name.len()
+    while k > 0 && std.text.is_ascii_digit(name.byte(k - 1)) {
+        k -= 1
+    }
+    let num: Option<(u64, u64)> = .None
+    if k > 1 && k < name.len() && name.byte(k - 1) == 95u8 {
+        match bob.text.parse_usize(name[k..name.len()]) {
+            .Some(n) => num = .Some((k, n)),
+            .None => (),
+        }
+    }
+    Line { name: bob.text.st(name), num: num, checks: checks, lo: lo, hi: hi }
+}
+
+/// The parts, a line each; a run of 3 or more numbered ones with the same checks is one line,
+/// leaf_0..93, with the box of all. Copies differ only in place; the line says when the size
+/// does too (they are turned, or other parts).
+@inline(never)
+fn say_parts(ls: Vec<Line>) needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < ls.len() {
+        let lo = ls[i].lo
+        let hi = ls[i].hi
+        let n: u64 = 1
+        let vary = ""
+        let done = false
+        match ls[i].num {
+            .Some((k, first)) => {
+                let stop = false
+                while i + n < ls.len() && !stop {
+                    let same_num = match ls[i + n].num {
+                        .Some((kk, ff)) => kk == k && ff == first + n,
+                        .None => false,
+                    }
+                    if !same_num || ls[i + n].name[0..k] != ls[i].name[0..k] || ls[i + n].checks != ls[i].checks {
+                        stop = true
+                    } else {
+                        if ls[i + n].hi.sub(ls[i + n].lo).sub(ls[i].hi.sub(ls[i].lo)).len() > 1e-6 * (ls[i + n].lo.len() + ls[i + n].hi.len()) {
+                            vary = " sizes vary"
+                        }
+                        lo = lo.min(ls[i + n].lo)
+                        hi = hi.max(ls[i + n].hi)
+                        n += 1
+                    }
+                }
+                if n >= 3 {
+                    say_s(bob.text.cat10("- ", ls[i].name.clone(), "..", first + n - 1, ls[i].checks.clone(), jv(lo, false), "..", jv(hi, false), vary.clone(), "\n"))
+                    i += n
+                    done = true
+                }
+            },
+            .None => (),
+        }
+        if !done {
+            say_s(bob.text.cat7("- ", ls[i].name.clone(), ls[i].checks.clone(), jv(ls[i].lo, false), "..", jv(ls[i].hi, false), "\n"))
+            i += 1
+        }
+    }
+}
+
+/// Writes a file, or adds to its end (a video, a frame at a time).
+fn put_file(path: str, data: Vec<u8>, add: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if add {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.Append)
+        let fd = match fd_res {
+            .Ok(fd) => fd,
+            .Err(e) => return .Err(io_failed("writing ", path, e)),
+        }
+        let wr: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, data)? }
+        let failed = match wr {
+            .Ok(_) => "",
+            .Err(e) => io_failed("writing ", path, e),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if !failed.is_empty() {
+            return .Err(failed)
+        }
+        .Ok(())
+    } else {
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data)
+        match wr {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(io_failed("writing ", path, e)),
+        }
+    }
+}
+
+fn write_file(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    put_file(path, data, false)
+}
+
+/// Evaluates the script as frame `f` of `n` at `fps` frames a second, with the command line's
+/// size and samples.
+@inline(never)
+fn eval_at(mut it: bob.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps: u64) -> Result<(), str> {
+    it.reset()
+    it.strict = o.strict
+    if f == 0.0 && o.scene {
+        it.scene.glb_instances = .Some(bob.lang.GlbInstances { groups: 0, placements: Vec.new() })
+    }
+    it.time = [f, n.to_f64(), fps.to_f64()]
+    // Parts are kept if the script is going to run again: a clip has its frames or names in it.
+    let any_nl = false
+    for s in o.sets {
+        if bob.text.has(s, "\n") {
+            any_nl = true
+            break
+        }
+    }
+    it.keep = (n > 1 || bob.text.has(src, "frames") || bob.text.has(src, "clips")) && !(o.outs.is_empty() && o.renders.is_empty()) && !any_nl
+    let prog = it.parsed(src, std.u64.MAX, o.sets)?
+    it.run(move prog)?
+    it.forget()
+    if o.frames > 0 {
+        it.scene.render.frames = o.frames.to_f64()
+    }
+    if o.spp > 0 {
+        it.scene.render.spp = o.spp
+    }
+    if o.size.0 > 0 {
+        it.scene.render.width = o.size.0
+        it.scene.render.height = o.size.1
+    } else if o.preview && it.scene.render.width > 400 {
+        // A quick look: 400 pixels wide at the script's aspect, few samples.
+        let nh = (it.scene.render.height * 400) / it.scene.render.width
+        it.scene.render.height = if nh < 1 { 1 } else { nh }
+        it.scene.render.width = 400
+    }
+    it.scene.render.fast = it.scene.render.fast || o.fast
+    if o.preview && o.spp == 0 {
+        it.scene.render.spp = std.num.min(it.scene.render.spp, 8u64)
+    }
+    .Ok(())
+}
+
+/// Applies `--set name=value` (or several, `a=1;b=2`): each value replaces the expression of the
+/// script's first top-level assignment to that name.
+@inline(never)
+pub fn set_var(mut prog: Vec<bob.lang.Stmt>, s: str) -> Result<(), str> {
+    let v = match bob.lang.parse(s) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bob.text.cat4("--set ", s.clone(), ": ", e)),
+    }
+    let vi = 0u64
+    while vi < v.len() {
+        let st = v[vi]
+        match st {
+            bob.lang.Stmt.Assign(name, e, _) => {
+                let name = bob.text.st(name)
+                let i: u64 = 0
+                let found = false
+                while i < prog.len() && !found {
+                    match prog[i] {
+                        bob.lang.Stmt.Assign(n, _, _) => {
+                            if n == name {
+                                found = true
+                            } else {
+                                i += 1
+                            }
+                        },
+                        _ => i += 1,
+                    }
+                }
+                if i >= prog.len() {
+                    return .Err(bob.text.cat5("--set ", name.clone(), ": the script has no top-level `", name, " = ...`"))
+                }
+                let old = prog.try_remove(i)
+                match old {
+                    .Some(bob.lang.Stmt.Assign(n, old_e, line)) => {
+                        let replaced = bob.lang.Stmt.Assign(n, e.clone(), line)
+                        let ins = try { prog.insert(i, replaced)? }
+                        match ins {
+                            .Ok(_) => (),
+                            .Err(_) => return .Err(bob.text.st("--set: could not replace the assignment")),
+                        }
+                    },
+                    _ => return .Err(bob.text.cat5("--set ", name.clone(), ": the script has no top-level `", name, " = ...`")),
+                }
+            },
+            _ => return .Err(bob.text.cat2(bob.text.cat2("--set ", s.clone()), ": give name=value")),
+        }
+        vi += 1
+    }
+    .Ok(())
+}
+
+/// `out.png` as `out_0007.png` for frame 7.
+@inline(never)
+fn numbered(path: str, k: u64) -> str {
+    // Its last dot, if that isn't the one of a folder.
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 46u8 && path.byte(i - 1) != 47u8 {
+        i -= 1
+    }
+    i = if i > 0 && path.byte(i - 1) == 46u8 { i - 1 } else { path.len() }
+    let d = bob.text.cat1(k + 10000)
+    bob.text.cat4(path[0..i].clone(), "_", d[1..5].clone(), path[i..path.len()].clone())
+}
+
+/// Reads the pictures the scene names (paths from the working directory): the textures, then
+/// the environment. Those that are among the `old` ones are taken from there.
+fn load_images(mut sc: bob.lang.Scene, mut old: Vec<bob.mesh.Img>) -> Result<(), str> needs { std.sys.Fs } {
+    if !sc.images.is_empty() {
+        return .Ok(())
+    }
+    // Only the optional environment may be empty. Skipping a map shifts every later index.
+    for f in sc.tex {
+        if f.trim().is_empty() {
+            return .Err(bob.text.st("expected a non-empty texture path"))
+        }
+    }
+    sc.tex.push(bob.text.st(sc.world.hdri))
+    let small = sc.uv_maps()
+    let i: u64 = 0
+    while i < sc.tex.len() {
+        let f = bob.text.st(sc.tex[i])
+        if !f.is_empty() {
+            let color = sc.render.ground_mat.ti[0].to_u64() == i + 1
+            if !color {
+                let pi = 0u64
+                while pi < sc.parts.len() {
+                    if sc.parts[pi].1.mat.view().ti[0].to_u64() == i + 1 {
+                        color = true
+                        break
+                    }
+                    pi += 1
+                }
+            }
+            let prefix = (if small { 2u64 } else { 0u64 }) + (if color { 1u64 } else { 0u64 })
+            let of = bob.text.cat2(prefix, f.clone())
+            let found = false
+            let j = 0u64
+            while j < old.len() && !found {
+                if old[j].of == of {
+                    found = true
+                } else {
+                    j += 1
+                }
+            }
+            if found {
+                match old.try_remove(j) {
+                    .Some(im) => sc.images.push(im),
+                    .None => (),
+                }
+                i += 1
+                continue
+            }
+            let d = read_bytes("can't read the picture ", f)?
+            let im = bob.mesh.Img.new(of)
+            let ok = if std.bytes.starts_with(d, b"\x89PNG") {
+                bob.uv.decode_png(d, color, mut im)
+            } else {
+                decode_hdr(d, mut im)
+            }
+            if !ok {
+                return .Err(bob.text.cat3("can't read the picture ", f, ": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)"))
+            }
+            if small {
+                bob.uv.shrink(mut im)
+            }
+            sc.images.push(im)
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+/// Radiance .hdr (run-length or flat scanlines), in linear light.
+@inline(never)
+fn decode_hdr(b: [u8], mut im: bob.mesh.Img) -> bool {
+    let i: u64 = 2
+    // The resolution line follows the blank line that ends the header.
+    while i < b.len() && (bob.uv.byte(b, i) != 10 || bob.uv.byte(b, i + 1) != 10) {
+        i += 1
+    }
+    let nums: [u64; 2] = [0, 0]
+    let k: u64 = 0
+    while k < 2 && i < b.len() {
+        let c = bob.uv.byte(b, i)
+        i += 1
+        if c >= 48 && c <= 57 && nums[k] < 100000 {
+            nums[k] = nums[k] * 10 + c - 48
+            let d = bob.uv.byte(b, i)
+            if d < 48 || d > 57 {
+                k += 1
+            }
+        }
+    }
+    i += 1
+    let w = nums[1]
+    let h = nums[0]
+    // Run-length data packs at most 16 pixels a byte, so a bigger size is a corrupt header.
+    if bob.uv.byte(b, 0) != 35 || std.num.min(w, h) < 2 || w * h > b.len() * 16 {
+        return false
+    }
+    im.w = w
+    im.h = h
+    im.raw = bob.math.room<u32>(w * h)
+    // One scanline, channel by channel.
+    let sl: Vec<u8> = bob.math.filled(w * 4, 0u8)
+    while im.raw.len() < w * h {
+        if i > b.len() {
+            return false
+        }
+        let j: u64 = 0
+        if bob.uv.byte(b, i) != 2 || bob.uv.byte(b, i + 1) != 2 || bob.uv.byte(b, i + 2) > 127 {
+            // Four bytes a pixel. Three ones mark the oldest run lengths, which nothing writes now.
+            let x: u64 = 0
+            while x < w {
+                if i + 4 > b.len() || (bob.uv.byte(b, i) == 1 && bob.uv.byte(b, i + 1) == 1 && bob.uv.byte(b, i + 2) == 1) {
+                    return false
+                }
+                let kk: u64 = 0
+                while kk < 4 {
+                    sl[w * kk + x] = (bob.uv.byte(b, i) & 255).to_u8()
+                    i += 1
+                    kk += 1
+                }
+                x += 1
+            }
+            j = sl.len()
+        } else {
+            i += 4
+        }
+        while j < sl.len() && i <= b.len() {
+            let c = bob.uv.byte(b, i)
+            i += 1
+            let run = c > 128
+            let n = if run { c - 128 } else { c }
+            while n > 0 && j < sl.len() {
+                sl[j] = (bob.uv.byte(b, i) & 255).to_u8()
+                if !run {
+                    i += 1
+                }
+                j += 1
+                n -= 1
+            }
+            if run {
+                i += 1
+            }
+        }
+        let x: u64 = 0
+        while x < w {
+            let c0 = sl[x].to_u32()
+            let c1 = sl[w + x].to_u32()
+            let c2 = sl[w * 2 + x].to_u32()
+            let c3 = sl[w * 3 + x].to_u32()
+            im.raw.push(c0 | (c1 << 8) | (c2 << 16) | (c3 << 24))
+            x += 1
+        }
+    }
+    true
+}
+
+fn since_secs(start: u64) -> f64 {
+    (std.perf.now_ns() - start).to_f64() / 1000000000.0
+}
+
+fn since_ms(start: u64) -> f64 {
+    (std.perf.now_ns() - start).to_f64() / 1000000.0
+}
+
+/// How many threads can run at a time.
+@inline(never)
+fn cores() -> u64 needs { std.tasks.Tasks } {
+    std.tasks.Tasks.width()
+}
+
+/// Evaluates the script again for the time `at` (in frames) if `again`, and gets its scene ready to
+/// render: the threads, the limits and the pictures it uses.
+@inline(never)
+fn prepare_frame(mut it: bob.lang.Interp, src: str, o: Opts, at: f64, n: u64, fps: u64, again: bool) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let old: Vec<bob.mesh.Img> = Vec.new()
+    if again {
+        // Pictures take long to read: those that the frame before had too are taken from it.
+        old = std.mem.take(mut it.scene.images)
+        match eval_loaded(mut it, src, o, at, n, fps) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(bob.text.cat4("frame ", at.to_u64(), ": ", e)),
+        }
+    }
+    if it.held.threads > 0 {
+        it.scene.render.threads = it.held.threads
+    }
+    if it.scene.render.threads == 0 {
+        it.scene.render.threads = cores()
+    }
+    it.scene.render.threads = std.num.min(it.scene.render.threads, 256u64)
+    if std.u64.saturating_mul(it.scene.render.width, it.scene.render.height) > (1u64 << 25) {
+        return .Err(bob.text.st("render: size is at most 8192x4096 pixels in all"))
+    }
+    if it.scene.render.spp > 65536 {
+        return .Err(bob.text.st("render: spp is at most 65536"))
+    }
+    load_images(mut it.scene, mut old)
+}
+
+/// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
+@inline(never)
+fn render_image(sc: bob.lang.Scene, o: Opts, mut sum: Vec<Vec<f32>>, moment: u64, last: bool, mut held: bob.lang.Held) -> Result<bob.render.Image, str> needs { std.tasks.Tasks } {
+    // Renders show every finished part. Parts that only fed another
+    // part (helpers) are left out, unless --scene asks for everything.
+    let all: Vec<bob.mesh.Mesh> = Vec.new()
+    let i = 0u64
+    while i < sc.parts.len() {
+        if o.scene || sc.shown(sc.parts[i].0) {
+            all.push(sc.parts[i].1.clone())
+        }
+        i += 1
+    }
+    if all.is_empty() {
+        let j = 0u64
+        while j < sc.parts.len() {
+            all.push(sc.parts[j].1.clone())
+            j += 1
+        }
+    }
+    let empty = held.hi.x < held.lo.x
+    if empty {
+        let fi = 0u64
+        while fi < all.len() {
+            if !all[fi].faces.is_empty() {
+                empty = false
+                break
+            }
+            fi += 1
+        }
+    }
+    if empty && last {
+        return .Err(bob.text.st("nothing to render: the script makes no part, or only empty ones (names that start with _ are not parts)"))
+    }
+    let start = std.perf.now_ns()
+    let img = bob.render.render(sc, all, { => (std.perf.now_ns() - start).to_f64() / 1000000.0 }, mut sum, moment, last, mut held)
+    if empty {
+        // An empty first moment does not set the camera or the exposure for a part that enters later.
+        held.hi = bob.math.V3.splat(-1e300)
+        held.view = bob.math.V3.zero()
+        held.gain = 0.0
+    }
+    .Ok(img)
+}
+
+/// Renders frame `k` of `n` (evaluating the script again for it when there are several).
+@inline(never)
+fn picture(mut it: bob.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps: u64) -> Result<bob.render.Image, str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let t = std.perf.now_ns()
+    prepare_frame(mut it, src, o, k.to_f64(), n, fps, n > 1)?
+    // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
+    let open = bob.math.fmin(it.scene.render.shutter, 1.0)
+    let moments: u64 = if open > 0.0 && !it.scene.render.fast {
+        let m0 = it.scene.render.spp / 2
+        let m1 = if m0 < 1 { 1 } else { m0 }
+        if m1 > 32 { 32 } else { m1 }
+    } else {
+        1
+    }
+    let look_w = it.scene.render.width
+    let look_h = it.scene.render.height
+    let look_t = it.scene.render.transparent
+    let look_spp = (it.scene.render.spp + moments - 1) / moments
+    let air = it.scene.air
+    let sum: Vec<Vec<f32>> = Vec.new()
+    let j = 0u64
+    loop {
+        if moments > 1 {
+            let at = open * (j.to_f64() + 0.5) / moments.to_f64() + k.to_f64()
+            prepare_frame(mut it, src, o, at, n, fps, true)?
+            // What falls crosses the air for its part of the time.
+            it.scene.render.shutter = open / moments.to_f64()
+            // One picture: its size, its samples, and whether it snows, stay as at its start.
+            it.scene.render.width = look_w
+            it.scene.render.height = look_h
+            it.scene.render.transparent = look_t
+            it.scene.render.spp = look_spp
+            if (it.scene.air.much > 0.0) != (air.much > 0.0) {
+                air.t = at / fps.to_f64()
+                it.scene.air = air
+            }
+        }
+        j += 1
+        let img = render_image(it.scene, o, mut sum, j - 1, j == moments, mut it.held)?
+        if j == moments {
+            it.held.alone = (std.perf.now_ns() - t).to_f64() / 1000000000.0 - it.held.shared
+            return .Ok(img)
+        }
+    }
+}
+
+/// What the threads that make the frames of a film share: the frame to write next, the files written
+/// so far, the statistics of the last picture and what went wrong.
+struct Film {
+    next: u64,
+    written: Vec<str>,
+    stats: str,
+    failed: bool,
+    err: str,
+}
+
+/// Renders every `step`th frame from `k` on, up to `end` of `n`, and writes each when it is its turn.
+/// One that fails stops those after it.
+@inline(never)
+fn some_frames(mut it: bob.lang.Interp, src: str, o: Opts, mut k: u64, end: u64, step: u64, n: u64, fps: u64, mut written: Vec<str>) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let stats = ""
+    while k < end {
+        let img = picture(mut it, src, o, k, n, fps)?
+        stats = write_frame(img, o, k, n, fps, mut written)?
+        k += step
+    }
+    .Ok(stats)
+}
+
+/// The number, of kilobytes, after `key` in a file where Linux tells of memory. 0 elsewhere.
+@inline(never)
+fn memory(file: str, key: str) -> u64 needs { std.sys.Fs } {
+    let d = match read_bytes("", file) {
+        .Ok(d) => d,
+        .Err(_) => Vec.new(),
+    }
+    let t = std.text.from_utf8_lossy(d)
+    let i = match bob.text.find(t, key, 0) {
+        .Some(j) => j + key.len(),
+        .None => t.len(),
+    }
+    while i < t.len() && t.byte(i) <= 32u8 {
+        i += 1
+    }
+    let from = i
+    while i < t.len() && t.byte(i) > 32u8 {
+        i += 1
+    }
+    let w = t[from..i].clone()
+    let n = match bob.text.parse_i64(w) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+/// Renders frames `k` up to `end` of `n`, `many` at a time, each with an interpreter of its own.
+@inline(never)
+fn by_all(src: str, o: Opts, k: u64, end: u64, many: u64, n: u64, fps: u64, held: bob.lang.Held, mut written: Vec<str>) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let stats = ""
+    let start = k
+    while start < end {
+        let count = std.num.min(many, end - start)
+        let results = std.tasks.run_workers(count) { r: u64 =>
+            let it = bob.lang.Interp.new()
+            it.held = held
+            picture(mut it, src, o, start + r, n, fps)
+        }
+        let r = 0u64
+        while r < results.len() {
+            match results[r] {
+                .Ok(img) => stats = write_frame(img, o, start + r, n, fps, mut written)?,
+                .Err(e) => return .Err(e.clone()),
+            }
+            r += 1
+        }
+        start += count
+    }
+    .Ok(stats)
+}
+
+/// Renders all `n` frames. Most of the work on a frame is shared by the threads, but not running the
+/// script and building the scene. Where that takes long, each of several threads makes every so many
+/// frames. `cold` is how many seconds the first run of the script
+/// took, which each has to do again. Gives the statistics of the last.
+@inline(never)
+fn render_frames(mut it: bob.lang.Interp, src: str, o: Opts, n: u64, fps: u64, cold: f64, mut written: Vec<str>) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    // The second frame tells: the first has more to do. The last is made here too, for the report.
+    let k = std.num.min(n, 2)
+    let end = n - 1
+    let start = 0u64
+    let stats = some_frames(mut it, src, o, mut start, k, 1, n, fps, mut written)?
+    let left = std.num.max(end, k) - k
+    let all = it.scene.render.threads
+    let held = it.held.clone()
+    // More than two are hardly faster with four cores. Each needs as much memory as this one has had: those
+    // beside it get a quarter of what is free, and 300 MB at most.
+    let free = std.num.min(memory("/proc/meminfo", "MemAvailable:") / 4, 300000)
+    let many = std.num.min(std.num.min(all, cores() / 8 + 2), free / std.num.max(memory("/proc/self/status", "VmHWM:"), 1) + 1)
+    let k2 = k
+    if many > 1 && left.to_f64() * (held.alone * 0.5 - held.shared * 0.05) > cold {
+        held.threads = (all + many - 1) / many
+        stats = by_all(src, o, k, end, many, n, fps, held, mut written)?
+        k2 = end
+    }
+    let last_start = k2
+    let last_stats = some_frames(mut it, src, o, mut last_start, n, 1, n, fps, mut written)?
+    if k2 < n {
+        .Ok(last_stats)
+    } else {
+        .Ok(stats)
+    }
+}
+
+/// Writes the picture of frame `k` to every file the command line names; gives its statistics.
+@inline(never)
+fn write_frame(img: bob.render.Image, o: Opts, k: u64, n: u64, fps: u64, mut written: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let ri = 0u64
+    while ri < o.renders.len() {
+        let path = bob.text.st(o.renders[ri])
+        let w = img.w
+        let h = img.h
+        let f = bob.text.st(path)
+        let d: Vec<u8> = if ends_with_ci(path, ".y4m") {
+            bob.export.y4m(w, h, fps, img.rgb, k == 0)
+        } else if ends_with_ci(path, ".gif") {
+            let g = bob.export.gif(w, h, fps, img.rgb, k)
+            if k + 1 == n {
+                g.push(59u8)
+            }
+            g
+        } else {
+            if n > 1 {
+                f = numbered(path, k)
+            }
+            if img.a.is_empty() {
+                bob.export.png(w, h, 3, img.rgb)
+            } else {
+                // Transparent: RGBA with straight (unpremultiplied) alpha.
+                let q: Vec<u8> = bob.math.room<u8>(img.a.len() * 4)
+                let i = 0u64
+                while i < img.a.len() {
+                    let kk = 0u64
+                    while kk < 3 {
+                        q.push(img.rgb[i * 3 + kk])
+                        kk += 1
+                    }
+                    q.push(img.a[i])
+                    i += 1
+                }
+                bob.export.png(w, h, 4, q)
+            }
+        }
+        // A video grows a frame at a time; a picture is a file of its own.
+        let own = f != path
+        put_file(f, d, k > 0 && !own)?
+        if k == 0 || own {
+            written.push(f)
+        }
+        ri += 1
+    }
+    if n > 1 && !o.quiet && !o.json {
+        say_s(bob.text.cat5("frame ", k + 1, "/", n, "\n"))
+    }
+    .Ok(bob.text.st(img.stats))
+}
+
+/// Runs the script for each of the `n` frames, and for the one after them, where a loop starts over.
+/// Gives how each part moves, for the GLB, and last how the camera does.
+@inline(never)
+fn film(mut it: bob.lang.Interp, chosen: Vec<u64>, src: str, o: Opts, n: u64, fps: u64) -> Result<(Vec<bob.export.Take>, Vec<bob.lang.Clip>), str> needs { std.sys.Fs } {
+    let takes: Vec<bob.export.Take> = Vec.new()
+    let pi = 0u64
+    while pi < chosen.len() + 1 {
+        let nm = if pi < chosen.len() { bob.text.st(it.scene.parts[chosen[pi]].0) } else { "" }
+        takes.push(bob.export.Take { name: nm, rest: bob.mesh.Mesh.new(), poses: Vec.new(), key: 0, path: Vec.new() })
+        pi += 1
+    }
+    let pi = 0u64
+    while pi < chosen.len() {
+        let j = chosen[pi]
+        let m = it.scene.parts[j].1
+        match bob.mesh.Material.bind(m.mat.view()) {
+            .Some(b) => {
+                if b.mark == bob.rig.mark(m.verts, 0) {
+                    takes[pi].rest = m.clone()
+                    takes[pi].rest.hold()
+                    let vi = 0u64
+                    while vi < takes[pi].rest.verts.len() && vi < b.rest.len() {
+                        takes[pi].rest.verts[vi] = b.rest[vi].p
+                        vi += 1
+                    }
+                    takes[pi].rest.drape(.None)
+                } else {
+                    let nm = bob.text.st(it.scene.parts[j].0)
+                    bob.lang.once(mut it.scene.warn, bob.text.cat2(nm, ": changed after bind(), so the GLB has it as a still; bind last"))
+                }
+            },
+            .None => (),
+        }
+        pi += 1
+    }
+    let bad: Result<(), str> = .Ok(())
+    let still = ""
+    let k = 0u64
+    let scene = bob.lang.Scene.new()
+    std.mem.swap(mut scene, mut it.scene)
+    let spans: Vec<bob.lang.Clip> = std.mem.take(mut scene.clips)
+    it.posing = true
+    let named = !spans.is_empty()
+    if !named {
+        spans.push(bob.lang.Clip.new("", 0.0, false))
+    }
+    let c = 0u64
+    while c < spans.len() {
+        let last: u64 = if named {
+            spans[c].frames(fps.to_f64()).to_u64()
+        } else if n < 2 {
+            0
+        } else {
+            n
+        }
+        spans[c].at = k
+        spans[c].n = last + 1
+        it.pick = if named { c + 1 } else { 0 }
+        let f = 0u64
+        while f < last + 1 {
+            if k > 0 || named {
+                match eval_loaded(mut it, src, o, f.to_f64(), n, fps) {
+                    .Err(e) => if f < last {
+                        bad = .Err(bob.text.cat4("frame ", f, ": ", e))
+                    },
+                    .Ok(_) => (),
+                }
+            }
+            if bad is .Err(_) {
+                break
+            }
+            let ti = 0u64
+            while ti < takes.len() {
+                let tname = bob.text.st(takes[ti].name)
+                if !takes[ti].rest.verts.is_empty() {
+                    let bind_opt: Option<bob.rig.Bind> = if k == 0 {
+                        match find_part(scene, tname) {
+                            .Some(pi2) => bob.mesh.Material.bind(scene.parts[pi2].1.mat.view()),
+                            .None => .None,
+                        }
+                    } else {
+                        match find_part(it.scene, tname) {
+                            .Some(pi2) => bob.mesh.Material.bind(it.scene.parts[pi2].1.mat.view()),
+                            .None => .None,
+                        }
+                    }
+                    let p = match bind_opt {
+                        .Some(b) => {
+                            if k == 0 || bob.rig.alike(b.rig, takes[ti].poses[0]) {
+                                b.rig.clone()
+                            } else {
+                                takes[ti].poses[k - 1].clone()
+                            }
+                        },
+                        .None => takes[ti].poses[k - 1].clone(),
+                    }
+                    takes[ti].poses.push(p)
+                    takes[ti].key = bob.rig.key(takes[ti].poses[k], takes[ti].key, true)
+                } else if takes[ti].path.len() == k && (named || last > 0) {
+                    let m_opt: Option<bob.anim.Moved> = if ti < chosen.len() {
+                        let j = chosen[ti]
+                        if k == 0 {
+                            match find_part(scene, tname) {
+                                .Some(pi2) => bob.anim.motion(scene.parts[j].1.verts, scene.parts[pi2].1.verts),
+                                .None => .None,
+                            }
+                        } else {
+                            match find_part(it.scene, tname) {
+                                .Some(pi2) => bob.anim.motion(scene.parts[j].1.verts, it.scene.parts[pi2].1.verts),
+                                .None => .None,
+                            }
+                        }
+                    } else if k == 0 {
+                        .Some(bob.export.seen(scene.camera))
+                    } else {
+                        .Some(bob.export.seen(it.scene.camera))
+                    }
+                    match m_opt {
+                        .Some(m) => {
+                            // The key of what moves without bones is whether it does.
+                            let moved = !takes[ti].path.is_empty() && !takes[ti].path[0].same(m)
+                            if moved {
+                                takes[ti].key |= 1u64
+                            }
+                            takes[ti].path.push(m)
+                        },
+                        .None => {
+                            // The frame after the last may be past the end of the script's motion.
+                            if f == last && f > 0 {
+                                let prev = takes[ti].path[k - 1].clone()
+                                takes[ti].path.push(prev)
+                            } else {
+                                still = bob.text.cat3(still.clone(), " ", tname)
+                            }
+                        },
+                    }
+                }
+                ti += 1
+            }
+            spans[c].speed = if k == 0 { scene.speed } else { it.scene.speed }
+            k += 1
+            f += 1
+        }
+        c += 1
+    }
+    it.pick = 0
+    it.posing = false
+    std.mem.swap(mut scene, mut it.scene)
+    let ti = 0u64
+    while ti < takes.len() {
+        if takes[ti].path.len() < k || takes[ti].key == 0 {
+            takes[ti].path.clear()
+        }
+        ti += 1
+    }
+    if !still.is_empty() && k > 1 {
+        bob.lang.once(mut it.scene.warn, bob.text.cat2("the GLB has these as stills, for their shape changes over the frames:", still))
+    }
+    match bad {
+        .Ok(_) => .Ok((takes, spans)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The GLB of `parts` with the clip of the `n` frames, or with those that the script names.
+@inline(never)
+fn animated(mut it: bob.lang.Interp, chosen: Vec<u64>, src: str, o: Opts, n: u64, fps: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let pair = film(mut it, chosen, src, o, n, fps)?
+    let takes = pair.0
+    let spans = pair.1
+    let scv: bob.lang.Scene = it.scene.clone()
+    let data = bob.export.glb(picked(it.scene, chosen), .Some(scv), takes, mut spans, fps)
+    let c = 0u64
+    while c < spans.len() {
+        if !spans[c].name.is_empty() {
+            let nm = bob.text.st(spans[c].name)
+            let secs = (spans[c].n - 1).to_f64() / fps.to_f64()
+            let msg = bob.text.cat7("clip ", nm, ": ", G { x: secs, full: false }, if spans[c].loops { " s, repeats, " } else { " s, " }, bob.text.fixed(spans[c].speed, 2), " m/s")
+            it.scene.log.push(msg)
+        }
+        if spans[c].open >= 0.002 {
+            let nm = bob.text.st(spans[c].name)
+            bob.lang.once(mut it.scene.warn, bob.text.cat5("clip ", nm.clone(), " does not end as it starts: end it on its first pose, or tell clips(once=[\"", nm, "\"])"))
+        }
+        c += 1
+    }
+    // Another file has the clips too.
+    if !spans[0].name.is_empty() {
+        std.mem.swap(mut it.scene.clips, mut spans)
+    }
+    .Ok(data)
+}
+
+/// The parts that are written, by their numbers.
+@inline(never)
+fn picked(sc: bob.lang.Scene, chosen: Vec<u64>) -> Vec<(str, bob.mesh.Mesh)> {
+    let out: Vec<(str, bob.mesh.Mesh)> = Vec.new()
+    let i = 0u64
+    while i < chosen.len() {
+        let j = chosen[i]
+        out.push((bob.text.st(sc.parts[j].0), sc.parts[j].1.clone()))
+        i += 1
+    }
+    out
+}
+
+/// Warns of the shown parts that are not among the `chosen` ones, which --out writes.
+@inline(never)
+fn left_out(mut sc: bob.lang.Scene, chosen: Vec<u64>) {
+    let left = bob.text.st("--out left out")
+    let n = 0u64
+    let pi = 0u64
+    while pi < sc.parts.len() {
+        let pname = bob.text.st(sc.parts[pi].0)
+        if sc.shown(pname) {
+            let found = false
+            let ci = 0u64
+            while ci < chosen.len() && !found {
+                if chosen[ci] == pi {
+                    found = true
+                } else {
+                    ci += 1
+                }
+            }
+            if !found {
+                n += 1
+                if n < 4 {
+                    left = bob.text.cat3(left.clone(), " ", pname)
+                } else if n == 4 {
+                    left = bob.text.cat2(left.clone(), " ...")
+                }
+            }
+        }
+        pi += 1
+    }
+    if n > 0 {
+        left = bob.text.cat2(left.clone(), ": add --scene to write all parts")
+        sc.warn.push(left)
+    }
+}
+
+/// A number for the path of a file, the same for two of them once in 10^19.
+@overflow(wrap)
+@inline(never)
+fn path_key(path: str) -> u64 {
+    let h: u64 = 5381
+    let i = 0u64
+    while i < path.len() {
+        h = (h ^ path.byte(i).to_u64()) * 0x9E3779B97F4A7C15u64
+        h = (h << 29) | (h >> 35)
+        i += 1
+    }
+    h
+}
+
+/// Stops a script with too many frames, and one that would write a file that has its key in `past`:
+/// a frame can have the name of another script's picture.
+fn allowed(o: Opts, n: u64, fps: u64, past: Vec<u64>) -> Result<(), str> {
+    if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
+        return .Err(bob.text.st("frames must be 1 to 10000 and fps 1 to 1000"))
+    }
+    let m = o.outs.len()
+    let i = 0u64
+    let k = 0u64
+    while i < m + o.renders.len() {
+        let path = if i < m { o.outs[i] } else { o.renders[i - m] }
+        let many = n > 1 && ends_with_ci(path, ".png")
+        let f = if many { numbered(path, k) } else { bob.text.st(path) }
+        let key = path_key(f)
+        let pi = 0u64
+        while pi < past.len() {
+            if past[pi] == key {
+                return .Err(bob.text.cat2("batch already wrote ", f.clone()))
+            }
+            pi += 1
+        }
+        k += 1
+        if !many || k == n {
+            i += 1
+            k = 0
+        }
+    }
+    .Ok(())
+}
+
+/// The place in `known` of a part that `pi` is a copy of, moved without a turn.
+@inline(never)
+fn twin_of(parts: Vec<(str, bob.mesh.Mesh)>, known: Vec<u64>, pi: u64) -> Option<u64> {
+    let m = parts[pi].1
+    if m.verts.is_empty() {
+        return .None
+    }
+    let p = m.verts[0]
+    let i = known.len()
+    let end = if i > 256 { i - 256 } else { 0 }
+    while i > end {
+        i -= 1
+        let oi = known[i]
+        let o = parts[oi].1
+        if o.verts.len() != m.verts.len() || o.faces.len() != m.faces.len() {
+            continue
+        }
+        let by = p.sub(o.verts[0])
+        let size = m.verts[m.verts.len() - 1].sub(p).len() * 1e-10
+        let far = false
+        let j = 0u64
+        while j < m.verts.len() {
+            if m.verts[j].sub(o.verts[j]).sub(by).len() > size {
+                far = true
+                break
+            }
+            j += 1
+        }
+        if !far {
+            let same = true
+            let f = 0u64
+            while f < m.faces.len() {
+                let a = m.faces[f]
+                let b = o.faces[f]
+                if a.len() != b.len() {
+                    same = false
+                    break
+                }
+                let k = 0u64
+                while k < a.len() {
+                    if a[k] != b[k] {
+                        same = false
+                        break
+                    }
+                    k += 1
+                }
+                if !same {
+                    break
+                }
+                f += 1
+            }
+            if same {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Runs the script `src` read from `o.script`. `tag` goes first in its JSON line (a batch names the
+/// script there). `past` has the keys of the files that the batch has written.
+@inline(never)
+fn cmd_eval(o: Opts, src: Result<str, str>, tag: str, mut past: Vec<u64>) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let it = bob.lang.Interp.new()
+    let chosen: Vec<u64> = Vec.new()
+    let written: Vec<str> = Vec.new()
+    let r = eval_with(mut it, mut chosen, mut written, o, src, tag, past)
+    // Also those of a film that stopped halfway.
+    let i = 0u64
+    while i < written.len() {
+        past.push(path_key(written[i]))
+        i += 1
+    }
+    r
+}
+
+@inline(never)
+fn eval_with(mut it: bob.lang.Interp, mut chosen: Vec<u64>, mut written: Vec<str>, o: Opts, src: Result<str, str>, tag: str, past: Vec<u64>) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let src_text = match src {
+        .Ok(s) => bob.text.st(s),
+        .Err(e) => return .Err(bob.text.st(e)),
+    }
+    let fps0 = if o.fps > 0 { o.fps } else { 30 }
+    let res = eval_loaded(mut it, src_text, o, 0.0, std.num.max(o.frames, 1), fps0)
+    let t_eval = since_ms(t0)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if o.json {
+                let ms = if o.full { bob.text.cat2(",\"elapsed_ms\":", Jn { x: t_eval }) } else { "" }
+                say_s(bob.text.cat6("{", tag.clone(), "\"ok\":false,\"error\":", bob.text.quoted(e, true), ms, "}\n"))
+            } else {
+                complain(e)
+            }
+            return .Err("")
+        },
+    }
+    let n: u64 = if o.frames > 0 { o.frames } else { it.scene.render.frames.to_u64() }
+    let fps: u64 = if o.fps > 0 { o.fps } else { it.scene.render.fps.to_u64() }
+    if o.frames == 0 && !it.scene.clips.is_empty() {
+        let total = 0u64
+        let ci = 0u64
+        while ci < it.scene.clips.len() {
+            total += it.scene.clips[ci].frames(fps.to_f64()).to_u64()
+            ci += 1
+        }
+        n = total
+    }
+    allowed(o, n, fps, past)?
+    // Which parts to export.
+    // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
+    let bound = false
+    let pi = 0u64
+    while pi < it.scene.parts.len() && !bound {
+        if bob.mesh.Material.bind(it.scene.parts[pi].1.mat.view()).is_some() && it.scene.shown(it.scene.parts[pi].0) {
+            bound = true
+        }
+        pi += 1
+    }
+    if o.outs.is_empty() {
+        // Nothing to write.
+    } else if o.scene || bound {
+        let pi = 0u64
+        while pi < it.scene.parts.len() {
+            if o.scene || (bob.mesh.Material.bind(it.scene.parts[pi].1.mat.view()).is_some() && it.scene.shown(it.scene.parts[pi].0)) {
+                chosen.push(pi)
+            }
+            pi += 1
+        }
+    } else {
+        let last_name = bob.text.st(it.scene.last)
+        match find_part(it.scene, last_name) {
+            .Some(pi2) => chosen.push(pi2),
+            .None => (),
+        }
+    }
+    let oi = 0u64
+    while oi < o.outs.len() {
+        let path = bob.text.st(o.outs[oi])
+        let name = if o.format.is_empty() { bob.text.st(path) } else { bob.text.cat2(".", o.format.clone()) }
+        let to = kind(name, WRITES)
+        let data: Vec<u8> = if to == 0 {
+            let picked_parts = picked(it.scene, chosen)
+            let meshes: Vec<bob.mesh.Mesh> = Vec.new()
+            let mi = 0u64
+            while mi < picked_parts.len() {
+                meshes.push(picked_parts[mi].1.clone())
+                mi += 1
+            }
+            bob.export.stl(meshes)
+        } else if to == 1 {
+            bob.export.obj(picked(it.scene, chosen))
+        } else if to == 2 {
+            if it.scene.uv_maps() {
+                load_images(mut it.scene, mut Vec.new())?
+            }
+            animated(mut it, chosen, src_text, o, n, fps)?
+        } else if to < 99 {
+            bob.files.write(to, picked(it.scene, chosen), it.scene.units)?
+        } else {
+            return .Err(bob.text.cat2("unsupported output format: ", path.clone()))
+        }
+        write_file(path, data)?
+        written.push(bob.text.st(path))
+        oi += 1
+    }
+    if !o.scene && !o.outs.is_empty() {
+        left_out(mut it.scene, chosen)
+    }
+    // The report is about frame 0, the one that --out writes, so it comes before the renders.
+    let spent = since_secs(t0)
+    let found: Vec<str> = std.mem.take(mut it.scene.warn)
+    let log: Vec<str> = std.mem.take(mut it.scene.log)
+    let warns: Vec<str> = if o.quiet { found } else { bob.lang.warnings(it.scene, mut found) }
+    let any_glb = false
+    let oi = 0u64
+    while oi < o.outs.len() {
+        if ends_with_ci(o.outs[oi], ".glb") {
+            any_glb = true
+            break
+        }
+        oi += 1
+    }
+    if it.scene.has_coat_map() && any_glb {
+        warns.push(bob.text.st("GLB export omits clearcoat_tex"))
+    }
+    if !o.outs.is_empty() {
+        let picked_parts = picked(it.scene, chosen)
+        let has_fur = false
+        let fi = 0u64
+        while fi < picked_parts.len() {
+            if picked_parts[fi].1.mat.view().fur().is_some() {
+                has_fur = true
+                break
+            }
+            fi += 1
+        }
+        if has_fur {
+            warns.push(bob.text.st("fur() shows in renders only: the file has the part without its strands"))
+        }
+    }
+    if it.scene.render.fast && !o.renders.is_empty() && (it.scene.render.shutter > 0.0 || it.scene.air.much > 0.0 || it.scene.camera.aperture > 0.0) {
+        warns.push(bob.text.st("--fast draws no motion blur, lens blur, snow or rain"))
+    }
+    let pj = ""
+    let lines: Vec<Line> = Vec.new()
+    // The checks of each part; what a copy of it elsewhere shows of them is the same.
+    let known: Vec<u64> = Vec.new()
+    let reports: Vec<bob.mesh.Report> = Vec.new()
+    let pi = 0u64
+    while pi < it.scene.parts.len() {
+        if !o.quiet {
+            let i = match twin_of(it.scene.parts, known, pi) {
+                .Some(i) if !o.full => i,
+                _ => {
+                    known.push(pi)
+                    reports.push(bob.mesh.report(it.scene.parts[pi].1))
+                    known.len() - 1
+                },
+            }
+            let r = reports[i]
+            if o.json {
+                bob.text.put1(mut pj, bob.text.sep())
+                let (pjs, _) = part_json(it.scene.parts[pi].0, it.scene.parts[pi].1, r, o.full, false)
+                bob.text.put1(mut pj, pjs)
+            } else {
+                let ln = line_of(it.scene.parts[pi].0, it.scene.parts[pi].1, r)
+                lines.push(ln)
+            }
+        }
+        pi += 1
+    }
+    let t1 = std.perf.now_ns()
+    if n > 1 && !o.renders.is_empty() {
+        // The box round all the film shows, from a few of its frames.
+        let held = bob.lang.Held.new()
+        held.film = true
+        // The highest that all of it is above in one of them.
+        let top = -1e300
+        let j = 0u64
+        let m = std.num.min(n, 9) - 1
+        while j <= m {
+            // An error is told when its frame is rendered.
+            let step = ((n - 1) * j) / std.num.max(m, 1)
+            let _ = eval_loaded(mut it, src_text, o, step.to_f64(), n, fps)
+            let low = 1e300
+            let pi = 0u64
+            while pi < it.scene.parts.len() {
+                if !it.scene.parts[pi].1.faces.is_empty() && (o.scene || it.scene.shown(it.scene.parts[pi].0)) {
+                    let (lo, hi) = it.scene.parts[pi].1.bbox()
+                    low = bob.math.fmin(low, lo.z)
+                    held.lo = held.lo.min(lo)
+                    held.hi = held.hi.max(hi)
+                }
+                pi += 1
+            }
+            top = bob.math.fmax(top, low)
+            j += 1
+        }
+        // Who stands on z = 0 and only at times goes a little lower, as with the tip of a sword, keeps
+        // the ground there.
+        let h = held.hi.z - held.lo.z
+        if held.lo.z > h * -0.1 && top > h * -1e-3 {
+            held.lo.z = bob.math.fmax(held.lo.z, bob.math.fmin(top, 0.0))
+        }
+        it.held = held
+    }
+    let r: Result<str, str> = if o.renders.is_empty() {
+        .Ok(bob.text.st(""))
+    } else {
+        render_frames(mut it, src_text, o, n, fps, spent, mut written)
+    }
+    let total = (spent + since_secs(t1)) * 1000.0
+    match r {
+        .Ok(stats) => {
+            tell(o, it.scene, tag, t_eval, total, warns, log, written, pj, lines, stats)
+            .Ok(())
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The report of a script that ran, on standard output, and its warnings: the parts as JSON `pj` or as `lines`.
+@inline(never)
+fn tell(o: Opts, sc: bob.lang.Scene, tag: str, t_eval: f64, total: f64, warns: Vec<str>, log: Vec<str>, written: Vec<str>, pj: str, lines: Vec<Line>, stats: str) needs { std.sys.Stdio } {
+    if o.quiet {
+        for w in warns {
+            complain_as("warning: ", w)
+        }
+        return
+    }
+    if o.json {
+        let j = bob.text.cat3("{", tag.clone(), "\"ok\":true,\"elapsed_ms\":")
+        if o.full {
+            bob.text.put3(mut j, Jn { x: total }, ",\"eval_ms\":", Jn { x: t_eval })
+        } else {
+            bob.text.put1(mut j, bob.text.fixed(total, 0))
+        }
+        bob.text.put3(mut j, ",\"parts\":{", pj.clone(), "}")
+        if o.full || !sc.lights.is_empty() {
+            bob.text.put2(mut j, ",\"lights\":", sc.lights.len())
+        }
+        if o.full || !warns.is_empty() {
+            bob.text.put1(mut j, ",\"warnings\":[")
+            let i = 0u64
+            while i < warns.len() {
+                if i > 0 {
+                    bob.text.put1(mut j, ",")
+                }
+                bob.text.put1(mut j, bob.text.quoted(warns[i], true))
+                i += 1
+            }
+            bob.text.put1(mut j, "]")
+        }
+        if o.full || !log.is_empty() {
+            bob.text.put1(mut j, ",\"log\":[")
+            let i = 0u64
+            while i < log.len() {
+                if i > 0 {
+                    bob.text.put1(mut j, ",")
+                }
+                bob.text.put1(mut j, bob.text.quoted(log[i], true))
+                i += 1
+            }
+            bob.text.put1(mut j, "]")
+        }
+        if o.full || !written.is_empty() {
+            bob.text.put1(mut j, ",\"written\":[")
+            let i = 0u64
+            while i < written.len() {
+                if i > 0 {
+                    bob.text.put1(mut j, ",")
+                }
+                bob.text.put1(mut j, bob.text.quoted(written[i], true))
+                i += 1
+            }
+            bob.text.put1(mut j, "]")
+        }
+        if o.visibility {
+            let vis = bob.render.visibility(sc)
+            bob.text.put5(mut j, ",\"visibility\":{\"width\":", vis.w, ",\"height\":", vis.h, ",\"parts\":{")
+            let i = 0u64
+            while i < sc.parts.len() {
+                if i > 0 {
+                    bob.text.put1(mut j, ",")
+                }
+                let k = vis.pixels[i]
+                let b = vis.bbox[i]
+                bob.text.put4(mut j, bob.text.quoted(sc.parts[i].0, true), ":{\"visible_pixels\":", k, ",\"visible_bbox_px\":")
+                if k > 0 {
+                    bob.text.put9(mut j, "[", b[0], ",", b[1], ",", b[2], ",", b[3], "]")
+                } else {
+                    bob.text.put1(mut j, "null")
+                }
+                bob.text.put1(mut j, "}")
+                i += 1
+            }
+            bob.text.put1(mut j, "}}")
+        }
+        if o.full || !stats.is_empty() {
+            bob.text.put2(mut j, ",\"render\":", bob.text.quoted(stats, true))
+        }
+        bob.text.put1(mut j, "}\n")
+        say_s(j)
+    } else {
+        for w in warns {
+            complain_as("warning: ", w)
+        }
+        say_s(bob.text.cat5("OK [", bob.text.fixed(total, 2), "ms] parts=", sc.parts.len(), "\n"))
+        say_parts(lines)
+        for l in log {
+            say_line(l)
+        }
+        if !stats.is_empty() {
+            say_line(stats)
+        }
+        for w in written {
+            say_s(bob.text.cat3("wrote ", w.clone(), "\n"))
+        }
+    }
+}
+
+/// The file name in `path`.
+@inline(never)
+fn base(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 47u8 {
+        i -= 1
+    }
+    path[i..path.len()].clone()
+}
+
+/// The bytes of the file at `path`.
+@inline(never)
+fn read_bytes(what: str, path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r {
+        .Ok(d) => .Ok(d),
+        .Err(e) => .Err(io_failed(what, path, e)),
+    }
+}
+
+/// Reads the files that a glTF names, which are to be beside it, and its parts.
+@inline(never)
+fn load_gltf(data: Vec<u8>, mut f: bob.read.Loaded) needs { std.sys.Fs } {
+    let pair = bob.read.gltf_text(data)
+    let text = pair.0
+    let bin = pair.1
+    let j = bob.read.Json.new(text)
+    let files = bob.read.buffers(j, mut f.why)
+    let i = 0u64
+    while i < files.len() {
+        let name = bob.text.st(files[i].0)
+        if !name.is_empty() {
+            if name.starts_with("/") || bob.text.has(name, "..") || bob.text.has(name, "\\") || bob.text.has(name, ":") {
+                f.why = bob.text.cat3(f.why.clone(), ": its data is not beside it: ", name.clone())
+                break
+            }
+            let b = base(f.path)
+            let dir = f.path[0..f.path.len() - b.len()].clone()
+            let p = bob.text.cat2(dir, name.clone())
+            match read_bytes("reading ", p) {
+                .Ok(d) => files[i].1 = d,
+                .Err(e) => f.why = bob.text.cat3(f.why.clone(), ": ", e),
+            }
+        }
+        i += 1
+    }
+    f.unit = bob.text.cat2(f.unit.clone(), "m")
+    if f.why.is_empty() {
+        bob.read.gltf(j, files, bin, mut f)
+    }
+}
+
+/// Reads the mesh file at `path`.
+@inline(never)
+fn load_file(path: str) -> Result<bob.read.Loaded, str> needs { std.sys.Fs } {
+    let k = kind(path, READS)
+    if k > 99 {
+        return .Err(bob.text.cat2("unsupported mesh format: ", path.clone()))
+    }
+    let data = read_bytes("reading ", path)?
+    let all = bob.read.Loaded { path: path.clone(), parts: Vec.new(), unit: "", bad: false, why: "", left: data.len() * 32 + (1u64 << 27) }
+    let m = bob.mesh.Mesh.new()
+    if k == 0 || k == 1 {
+        load_mesh(data, k == 0, mut all, mut m)
+    } else if k == 2 || k == 3 {
+        bob.read.ply(data, mut all, mut m)
+    } else if k == 4 {
+        bob.read.mf3(data, mut all)
+    } else {
+        load_gltf(data, mut all)
+    }
+    // A file of one mesh has it by the name of the file.
+    if k < 4 {
+        let b = base(all.path)
+        let j = b.len()
+        while j > 0 && b.byte(j - 1) != 46u8 {
+            j -= 1
+        }
+        let end = if j > 0 { j - 1 } else { b.len() }
+        let b2 = b[0..end].clone()
+        all.bad = all.bad || (k > 1 && m.faces.is_empty())
+        all.parts.push((bob.text.st(b2), m))
+    }
+    if (all.bad || all.parts.is_empty()) && all.why.is_empty() {
+        all.why = bob.text.cat2(all.why.clone(), ": the file is empty, broken or cut short")
+    }
+    let i = 0u64
+    while i < all.parts.len() {
+        if k > 1 {
+            finish(mut all.parts[i].1, 0.0, mut all.why)
+        }
+        i += 1
+    }
+    if all.why.is_empty() {
+        .Ok(all)
+    } else {
+        .Err(bob.text.cat2(all.path.clone(), all.why.clone()))
+    }
+}
+
+/// Looks over a mesh that was read and joins its corners that are in one place. Adds to `why` what is
+/// wrong with it.
+@inline(never)
+fn finish(mut m: bob.mesh.Mesh, least: f64, mut why: str) {
+    let n = m.verts.len()
+    let nonfinite = false
+    let i = 0u64
+    while i < m.verts.len() && !nonfinite {
+        if !m.verts[i].len2().is_finite() {
+            nonfinite = true
+        }
+        i += 1
+    }
+    if nonfinite {
+        bob.text.put1(mut why, ": vertex coordinates must be finite numbers")
+    } else {
+        let bad_index = false
+        let fi = 0u64
+        while fi < m.faces.len() && !bad_index {
+            let face = m.faces[fi]
+            let kk = 0u64
+            while kk < face.len() {
+                if face[kk].to_u64() >= n {
+                    bad_index = true
+                    break
+                }
+                kk += 1
+            }
+            fi += 1
+        }
+        if bad_index {
+            bob.text.put1(mut why, ": a face refers to a missing vertex")
+        }
+    }
+    if why.is_empty() {
+        let (lo, hi) = m.bbox()
+        bob.mesh.weld(mut m, 1e-6 * bob.math.fmax(least, hi.sub(lo).len()))
+    }
+}
+
+fn first_word_bounds(line: str) -> (u64, u64) {
+    let i = 0u64
+    while i < line.len() && std.bytes.is_space(line.byte(i)) {
+        i += 1
+    }
+    let start = i
+    while i < line.len() && !std.bytes.is_space(line.byte(i)) {
+        i += 1
+    }
+    (start, i)
+}
+
+/// The first three numbers among the words of a line of a mesh file after the first, 0 for those it
+/// doesn't have, and how many it has.
+@inline(never)
+fn line_point(line: str) -> (bob.math.V3, u64) {
+    let xs: [f64; 3] = [0.0, 0.0, 0.0]
+    let n = 0u64
+    let i = 0u64
+    let word = 0u64
+    while i < line.len() {
+        while i < line.len() && std.bytes.is_space(line.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < line.len() && !std.bytes.is_space(line.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if word > 0 {
+                match bob.num.parse_f64(line[start..i]) {
+                    .Some(v) => {
+                        if n < 3 {
+                            xs[n] = v
+                        }
+                        n += 1
+                    },
+                    .None => (),
+                }
+            }
+            word += 1
+        }
+    }
+    (bob.math.v3(xs[0], xs[1], xs[2]), n)
+}
+
+/// The corners in the `f` line of an OBJ file that has `n` vertices so far, or, with `k` 1, `n` UVs.
+@inline(never)
+fn line_face(line: str, n: u64, k: u64) -> Vec<u32> {
+    let f: Vec<u32> = Vec.new()
+    let i = 0u64
+    let word = 0u64
+    while i < line.len() {
+        while i < line.len() && std.bytes.is_space(line.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < line.len() && !std.bytes.is_space(line.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if word > 0 {
+                let tok = line[start..i]
+                let from = 0u64
+                let seg = 0u64
+                let j = 0u64
+                let a = 0u64
+                let b = 0u64
+                let found = false
+                while j <= tok.len() && !found {
+                    if j == tok.len() || tok.byte(j) == 47u8 {
+                        if seg == k {
+                            a = from
+                            b = j
+                            found = true
+                        } else {
+                            seg += 1
+                            from = j + 1
+                        }
+                    }
+                    j += 1
+                }
+                if found {
+                    match bob.text.parse_i64(tok[a..b]) {
+                        .Some(iv) => {
+                            let idx: i64 = if iv < 0 {
+                                std.i64.saturating_add(iv, std.num.min(n, 4294967295u64).to_i64())
+                            } else {
+                                iv - 1
+                            }
+                            if idx >= 0 && idx <= 4294967295i64 {
+                                f.push(idx.to_u32())
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            word += 1
+        }
+    }
+    f
+}
+
+/// An `f32` from its bits, widened; a NaN reads as 0.
+@inline(never)
+pub fn wide_f32(bits: u32) -> f64 {
+    let x = std.f32.from_bits(bits)
+    if std.f32.is_nan(x) {
+        0.0
+    } else {
+        x.to_f64()
+    }
+}
+
+/// Reads an STL or OBJ file.
+@inline(never)
+fn load_mesh(data: Vec<u8>, stl: bool, mut f: bob.read.Loaded, mut m: bob.mesh.Mesh) {
+    let cut = false
+    // Its UVs, as `More::uv` has them.
+    let on: Vec<bob.math.V3> = Vec.new()
+    let vt: Vec<bob.math.V3> = Vec.new()
+    let has = false
+    if stl && data.len() >= 84 && (!std.bytes.starts_with(data, b"solid") || std.u64.saturating_add(std.u64.saturating_mul(bob.read.word(data, 80), 50), 84) == data.len()) {
+        cut = !bob.read.stl(data, mut m)
+    } else {
+        let text = if std.bytes.is_valid_utf8(data) {
+            std.text.from_utf8_lossy(data)
+        } else {
+            // Names in another encoding are not read.
+            let known = ""
+            let bi = 0u64
+            while bi < data.len() {
+                let b = data[bi]
+                if b < 128u8 {
+                    std.text.push_scalar(mut known, b.to_u32())
+                } else {
+                    std.text.push_scalar(mut known, 0xFFFDu32)
+                }
+                bi += 1
+            }
+            known
+        }
+        let face_buf: Vec<u32> = Vec.new()
+        let i = 0u64
+        while i < text.len() {
+            let end = match bob.text.find(text, "\n", i) {
+                .Some(j) => j,
+                .None => text.len(),
+            }
+            let line = text[i..end].clone()
+            i = end + 1
+            let (ws, we) = first_word_bounds(line)
+            let w = bob.text.which(line[ws..we], "v f vt vertex endloop")
+            if stl != (w > 2) || w > 4 {
+                continue
+            }
+            if w == 0 || w == 3 {
+                let (p, n) = line_point(line)
+                if n == 3 || (n > 3 && !stl) {
+                    let vi = m.add_vert(p)
+                    if stl {
+                        face_buf.push(vi)
+                    }
+                }
+            } else if w == 4 {
+                m.faces.push(std.mem.take(mut face_buf))
+            } else if w == 1 {
+                let face = line_face(line, m.verts.len(), 0)
+                if face.len() >= 3 {
+                    if !vt.is_empty() {
+                        let g = line_face(line, vt.len(), 1)
+                        has = has || !g.is_empty()
+                        bob.uv.face(face, g, m.verts, vt, mut on)
+                    }
+                    m.faces.push(face)
+                }
+            } else {
+                let p = line_point(line).0
+                vt.push(if p.len2() < 1e18 { bob.math.v3(p.x, p.y, 1.0) } else { bob.math.V3.zero() })
+            }
+        }
+        cut = stl && !text.contains("endsolid")
+    }
+    if cut {
+        bob.text.put1(mut f.why, ": the STL file is cut short")
+    }
+    finish(mut m, 1.0, mut f.why)
+    if has && f.why.is_empty() {
+        let matbox = m.mat.view_of_mut()
+        matbox[0].set(.None, on)
+        // On its triangles, however its faces are cut into them.
+        m.hold()
+        m.drape(.None)
+    }
+}
+
+/// Evaluates the script, reading mesh files it asks for into `it.assets` and rerunning until
+/// every requested mesh is loaded.
+@inline(never)
+fn eval_loaded(mut it: bob.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let rounds = 0u64
+    let res = eval_at(mut it, src, o, f, n, fps)
+    while !it.missing_assets.is_empty() && rounds < 1000 {
+        let wanted: Vec<(str, u64)> = std.mem.take(mut it.missing_assets)
+        let added = false
+        let wi = 0u64
+        while wi < wanted.len() {
+            let path = bob.text.st(wanted[wi].0)
+            let line = wanted[wi].1
+            let have = false
+            let i = 0u64
+            while i < it.assets.len() {
+                if it.assets[i].path == path {
+                    have = true
+                    break
+                }
+                i += 1
+            }
+            if !have {
+                match load_file(path) {
+                    .Ok(loaded) => {
+                        it.assets.push(loaded)
+                        added = true
+                    },
+                    .Err(e) => return .Err(bob.text.cat4("line ", line, ": ", e)),
+                }
+            }
+            wi += 1
+        }
+        if !added {
+            break
+        }
+        rounds += 1
+        res = eval_at(mut it, src, o, f, n, fps)
+    }
+    res
+}
+
+/// Runs the script, or a batch: `bob eval a.pipe b.pipe --out-dir DIR` runs each script, and
+/// each `--variant` of it, in turn, writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant
+/// k) and a JSON line each. One failing does not stop the rest; any failing exits 1.
+fn cmd_run(mut o: Opts) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    run_all(mut o)
+}
+
+fn run_all(mut o: Opts) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let batch = o.scripts.len() > 1 || !(o.out_dir.is_empty() && o.exts.is_empty() && o.variants.is_empty())
+    if batch && !(o.outs.is_empty() && o.renders.is_empty()) {
+        return .Err(bob.text.st("a batch writes with --out-dir DIR and --ext, not --out"))
+    }
+    if batch && !o.format.is_empty() {
+        return .Err(bob.text.st("a batch writes with --ext, not --format"))
+    }
+    if o.exts.is_empty() && !o.out_dir.is_empty() {
+        o.exts.push(bob.text.st("glb"))
+    }
+    let vs: Vec<str> = std.mem.take(mut o.variants)
+    let scripts: Vec<str> = std.mem.take(mut o.scripts)
+    let exts: Vec<str> = std.mem.take(mut o.exts)
+    if scripts.is_empty() {
+        scripts.push(bob.text.st("-"))
+    }
+    let past: Vec<u64> = Vec.new()
+    let nset = o.sets.len()
+    let r: Result<(), str> = .Ok(())
+    let si = 0u64
+    while si < scripts.len() {
+        // The file name without its folder and extension.
+        let s = bob.text.st(scripts[si])
+        let lo = 0u64
+        let hi = s.len()
+        let i = 0u64
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == 47u8 {
+                lo = i + 1
+                hi = s.len()
+            } else if c == 46u8 && i > lo {
+                hi = i
+            }
+            i += 1
+        }
+        // Read once: a script from standard input serves every variant.
+        let src = read_script(s, o.units)
+        let k = 0u64
+        while k == 0 || k < vs.len() {
+            let tag = ""
+            if batch {
+                let name = if lo <= hi && hi <= s.len() { s[lo..hi].clone() } else { bob.text.st("bob") }
+                tag = bob.text.cat3("\"script\":", bob.text.quoted(s, true), ",")
+                o.json = true
+                o.quiet = false
+                while o.sets.len() > nset {
+                    let _ = o.sets.try_pop()
+                }
+                if k < vs.len() {
+                    o.sets.push(bob.text.st(vs[k]))
+                    name = bob.text.cat3(name.clone(), "_", k)
+                    tag = bob.text.cat4(tag.clone(), "\"set\":", bob.text.quoted(vs[k], true), ",")
+                }
+                o.outs.clear()
+                o.renders.clear()
+                let ei = 0u64
+                while ei < exts.len() {
+                    let e = bob.text.st(exts[ei])
+                    let p = if o.out_dir.is_empty() {
+                        bob.text.cat3(name.clone(), ".", e.clone())
+                    } else {
+                        bob.text.cat5(o.out_dir.clone(), "/", name.clone(), ".", e.clone())
+                    }
+                    if e == "png" || e == "gif" || e == "y4m" {
+                        o.renders.push(p)
+                    } else {
+                        o.outs.push(p)
+                    }
+                    ei += 1
+                }
+            }
+            o.script = bob.text.st(s)
+            match cmd_eval(o, src, tag, mut past) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    if batch {
+                        say_error(tag, e)
+                        r = .Err("")
+                    } else {
+                        r = .Err(e)
+                    }
+                },
+            }
+            k += 1
+        }
+        si += 1
+    }
+    r
+}
+
+/// `bob inspect`: checks of each part of a mesh file, exact ones with `json`.
+@inline(never)
+fn inspect(path: str, json: bool) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs } {
+    let f = load_file(path)?
+    let one = f.parts.len() == 1 && kind(path, READS) < 4
+    let out = if json { "{\"ok\":true,\"parts\":{" } else { "" }
+    let i = 0u64
+    while i < f.parts.len() {
+        let name = if one { path } else { f.parts[i].0 }
+        let (j, t) = part_json(name, f.parts[i].1, bob.mesh.report(f.parts[i].1), json, true)
+        if i > 0 {
+            bob.text.put1(mut out, if json { "," } else { "\n" })
+        }
+        if json {
+            bob.text.put1(mut out, j)
+        } else {
+            bob.text.put1(mut out, t)
+        }
+        i += 1
+    }
+    if json {
+        bob.text.put1(mut out, "}}\n")
+    } else {
+        bob.text.put1(mut out, "\n")
+    }
+    say(out)
+    .Ok(())
+}
+
+fn real_main(args: Vec<str>) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        say_line(usage())
+        return .Ok(())
+    }
+    let command = bob.text.st(args[1])
+    let cmd = bob.text.which(command, "eval render spec version --version -V inspect help --help -h convert")
+    if cmd == 0 || cmd == 1 || cmd == 10 {
+        let i = 2u64
+        while i < args.len() {
+            if args[i] == "--help" || args[i] == "-h" {
+                say_line(usage())
+                return .Ok(())
+            }
+            i += 1
+        }
+        let o = parse_opts(args, 2)?
+        if command == "convert" {
+            // The first file to the others.
+            o.scene = true
+            let si = 1u64
+            while si < o.scripts.len() {
+                let s = bob.text.st(o.scripts[si])
+                o.outs.push(s)
+                si += 1
+            }
+            o.scripts.truncate(1)
+            if o.scripts.is_empty() || o.outs.is_empty() {
+                return .Err(bob.text.st("convert needs a file to read and one to write"))
+            }
+        }
+        if command == "render" && o.renders.is_empty() && o.exts.is_empty() {
+            return .Err(bob.text.st("render needs --out FILE.png"))
+        }
+        cmd_run(mut o)
+    } else if cmd == 2 {
+        let t = if args.len() > 2 { bob.text.st(args[2]) } else { "" }
+        let out = bob.lang.spec_text(t)
+        if out.is_empty() {
+            return .Err(bob.text.cat3("no spec topic '", t, "' (see `bob spec`)"))
+        }
+        say_line(out)
+        .Ok(())
+    } else if cmd == 3 || cmd == 4 || cmd == 5 {
+        say_s(bob.text.cat5("bob ", VERSION.clone(), "\n", PROJECT_URL.clone(), "\n"))
+        .Ok(())
+    } else if cmd == 6 {
+        let json = args.len() > 2 && args[2] == "--json"
+        let idx = if json { 3u64 } else { 2u64 }
+        if idx < args.len() && (!json || args.len() == 4) {
+            let f = bob.text.st(args[idx])
+            inspect(f, json)
+        } else {
+            .Err(bob.text.st("inspect needs one file"))
+        }
+    } else if cmd == 7 || cmd == 8 || cmd == 9 {
+        say_line(usage())
+        .Ok(())
+    } else {
+        .Err(bob.text.cat3("unknown command '", command.clone(), "' (eval render convert inspect spec version; --help)"))
+    }
+}
+
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let raw: Vec<str> = std.os.args()
+    let args: Vec<str> = Vec.new()
+    let prog = bob.text.st("bob")
+    args.push(prog)
+    for a in move raw {
+        args.push(a)
+    }
+    match real_main(args) {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            let json = false
+            for a in args {
+                if a == "--json" || a == "--full" {
+                    json = true
+                }
+            }
+            if json {
+                say_error("", e)
+            } else if !e.is_empty() {
+                complain(e)
+            }
+            1u8
+        },
+    }
+}

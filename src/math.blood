@@ -1,0 +1,814 @@
+// Small linear-algebra kit: 3-vectors and affine transforms.
+
+namespace bob.math
+
+@derive(Copy, Eq)
+pub struct V3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+@inline(always)
+pub fn v3(x: f64, y: f64, z: f64) -> V3 {
+    V3 { x, y, z }
+}
+
+/// A vector from three literals or plain floats.
+@inline(always)
+pub fn vf(x: f64, y: f64, z: f64) -> V3 {
+    V3 { x, y, z }
+}
+
+/// The normal of the triangle `a b c`, as long as twice its area, by a call.
+@inline(never)
+pub fn tri_normal(a: V3, b: V3, c: V3) -> V3 {
+    b.sub(a).cross(c.sub(a))
+}
+
+/// Newell's normal of a ring of `n` points, as long as twice its area.
+pub fn ring_normal(n: u64, at: (u64) -> V3) -> V3 {
+    let sum = V3.zero()
+    let i = 0u64
+    while i < n {
+        let a = at(i)
+        let b = at(if i + 1 < n { i + 1 } else { 0 })
+        sum.x += (a.y - b.y) * (a.z + b.z)
+        sum.y += (a.z - b.z) * (a.x + b.x)
+        sum.z += (a.x - b.x) * (a.y + b.y)
+        i += 1
+    }
+    sum
+}
+
+pub fn V3.zero() -> V3 {
+    vf(0.0, 0.0, 0.0)
+}
+pub fn V3.splat(a: f64) -> V3 {
+    v3(a, a, a)
+}
+pub fn V3.add(a: V3, o: V3) -> V3 {
+    v3(a.x + o.x, a.y + o.y, a.z + o.z)
+}
+pub fn V3.sub(a: V3, o: V3) -> V3 {
+    v3(a.x - o.x, a.y - o.y, a.z - o.z)
+}
+pub fn V3.mul(a: V3, s: f64) -> V3 {
+    v3(a.x * s, a.y * s, a.z * s)
+}
+pub fn V3.hadamard(a: V3, o: V3) -> V3 {
+    v3(a.x * o.x, a.y * o.y, a.z * o.z)
+}
+pub fn V3.neg(a: V3) -> V3 {
+    v3(-a.x, -a.y, -a.z)
+}
+pub fn V3.dot(a: V3, o: V3) -> f64 {
+    a.x * o.x + a.y * o.y + a.z * o.z
+}
+pub fn V3.cross(a: V3, o: V3) -> V3 {
+    v3(
+        a.y * o.z - a.z * o.y,
+        a.z * o.x - a.x * o.z,
+        a.x * o.y - a.y * o.x,
+    )
+}
+pub fn V3.len2(a: V3) -> f64 {
+    a.dot(a)
+}
+pub fn V3.len(a: V3) -> f64 {
+    a.len2().sqrt()
+}
+// The same by a call that takes places, for code that seldom runs: some 40 bytes less at each.
+@inline(never)
+pub fn V3.add_far(a: V3, o: V3) -> V3 {
+    a.add(o)
+}
+@inline(never)
+pub fn V3.sub_far(a: V3, o: V3) -> V3 {
+    a.sub(o)
+}
+@inline(never)
+pub fn V3.mul_far(a: V3, s: f64) -> V3 {
+    a.mul(s)
+}
+@inline(never)
+pub fn V3.dot_far(a: V3, o: V3) -> f64 {
+    a.dot(o)
+}
+@inline(never)
+pub fn V3.cross_far(a: V3, o: V3) -> V3 {
+    a.cross(o)
+}
+/// How far `a` is from `o`, by a call.
+@inline(never)
+pub fn V3.to(a: V3, o: V3) -> f64 {
+    a.sub(o).len()
+}
+/// The unit vector along `a` (z when it is too short to have a direction).
+@inline(never)
+pub fn V3.norm(a: V3) -> V3 {
+    a.norm_in()
+}
+/// `norm`, inlined, for hot loops (the path tracer, the booleans, per-face normals).
+@inline(always)
+pub fn V3.norm_in(a: V3) -> V3 {
+    let l = a.len()
+    if l > 1e-300 {
+        a.mul(1.0 / l)
+    } else {
+        vf(0.0, 0.0, 1.0)
+    }
+}
+pub fn V3.lerp(a: V3, o: V3, t: f64) -> V3 {
+    a.add(o.sub(a).mul(t))
+}
+pub fn V3.min(a: V3, o: V3) -> V3 {
+    v3(fmin(a.x, o.x), fmin(a.y, o.y), fmin(a.z, o.z))
+}
+pub fn V3.max(a: V3, o: V3) -> V3 {
+    v3(fmax(a.x, o.x), fmax(a.y, o.y), fmax(a.z, o.z))
+}
+pub fn V3.axis(a: V3, k: u64) -> f64 {
+    if k == 0 {
+        a.x
+    } else if k == 1 {
+        a.y
+    } else {
+        a.z
+    }
+}
+pub fn V3.max_comp(a: V3) -> f64 {
+    fmax(a.x, fmax(a.y, a.z))
+}
+pub fn V3.lum(a: V3) -> f64 {
+    0.2126 * a.x + 0.7152 * a.y + 0.0722 * a.z
+}
+
+/// f64 to i64 with Rattle's Real::to_i64 saturation at +-4.6e18 (hardware i64 limits break
+/// lattice + 1 arithmetic for very far points).
+pub fn sat_i64(x: f64) -> i64 {
+    let y = if x > 4.6e18 { 4.6e18 } else if x < -4.6e18 { -4.6e18 } else { x }
+    y.to_i64()
+}
+
+pub fn fmin(a: f64, b: f64) -> f64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+pub fn fmax(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+pub fn clamp(a: f64, lo: f64, hi: f64) -> f64 {
+    fmin(fmax(a, lo), hi)
+}
+
+pub const PI: f64 = 3.141592653589793;
+
+pub fn deg(a: f64) -> f64 {
+    a * PI / 180.0
+}
+
+/// Any unit vector perpendicular to n.
+@inline(never)
+pub fn perp(n: V3) -> V3 {
+    if n.x.abs() < 0.9 {
+        n.cross(vf(1.0, 0.0, 0.0)).norm()
+    } else {
+        n.cross(vf(0.0, 1.0, 0.0)).norm()
+    }
+}
+
+/// Row-major 3x4 affine matrix.
+@derive(Copy)
+pub struct Mat {
+    pub m: [f64; 12],
+}
+
+pub const AXES: [V3; 3] = [
+    V3 { x: 1.0, y: 0.0, z: 0.0 },
+    V3 { x: 0.0, y: 1.0, z: 0.0 },
+    V3 { x: 0.0, y: 0.0, z: 1.0 },
+];
+
+const O: f64 = 0.0;
+const I: f64 = 1.0;
+
+/// Sine and cosine with the rounding residue at quarter turns cleared.
+@inline(never)
+fn sin_cos(a: f64) -> (f64, f64) {
+    let s = a.sin()
+    let c = a.cos()
+    let z = if s.abs() < 1e-15 { 0.0 } else { s }
+    let w = if c.abs() < 1e-15 { 0.0 } else { c }
+    (z, w)
+}
+
+pub fn Mat.ident() -> Mat {
+    Mat { m: [I, O, O, O, O, I, O, O, O, O, I, O] }
+}
+pub fn Mat.translate(t: V3) -> Mat {
+    Mat { m: [I, O, O, t.x, O, I, O, t.y, O, O, I, t.z] }
+}
+pub fn Mat.scale(s: V3) -> Mat {
+    Mat { m: [s.x, O, O, O, O, s.y, O, O, O, O, s.z, O] }
+}
+@inline(never)
+pub fn Mat.rot_x(a: f64) -> Mat {
+    let (s, c) = sin_cos(a)
+    Mat { m: [I, O, O, O, O, c, -s, O, O, s, c, O] }
+}
+@inline(never)
+pub fn Mat.rot_y(a: f64) -> Mat {
+    let (s, c) = sin_cos(a)
+    Mat { m: [c, O, s, O, O, I, O, O, -s, O, c, O] }
+}
+pub fn Mat.rot_z(a: f64) -> Mat {
+    let (s, c) = sin_cos(a)
+    Mat { m: [c, -s, O, O, s, c, O, O, O, O, I, O] }
+}
+/// Euler XYZ in degrees (x applied first), like Blender's default.
+@inline(never)
+pub fn Mat.euler_deg(r: V3) -> Mat {
+    Mat.rot_z(deg(r.z)).mul(Mat.rot_y(deg(r.y)).mul(Mat.rot_x(deg(r.x))))
+}
+@inline(never)
+pub fn Mat.mul(a: Mat, o: Mat) -> Mat {
+    let out = [O; 12]
+    let i: u64 = 0
+    while i < 3 {
+        let j: u64 = 0
+        while j < 4 {
+            let s = a.m[i * 4] * o.m[j] + a.m[i * 4 + 1] * o.m[4 + j] + a.m[i * 4 + 2] * o.m[8 + j]
+            if j == 3 {
+                s += a.m[i * 4 + 3]
+            }
+            out[i * 4 + j] = s
+            j += 1
+        }
+        i += 1
+    }
+    Mat { m: out }
+}
+/// Written out, not by way of `vector`: this is for each point of a part that moves.
+pub fn Mat.point(a: Mat, p: V3) -> V3 {
+    v3(
+        a.m[0] * p.x + a.m[1] * p.y + a.m[2] * p.z + a.m[3],
+        a.m[4] * p.x + a.m[5] * p.y + a.m[6] * p.z + a.m[7],
+        a.m[8] * p.x + a.m[9] * p.y + a.m[10] * p.z + a.m[11],
+    )
+}
+@inline(never)
+pub fn Mat.vector(a: Mat, p: V3) -> V3 {
+    v3(
+        a.m[0] * p.x + a.m[1] * p.y + a.m[2] * p.z,
+        a.m[4] * p.x + a.m[5] * p.y + a.m[6] * p.z,
+        a.m[8] * p.x + a.m[9] * p.y + a.m[10] * p.z,
+    )
+}
+pub fn Mat.det(a: Mat) -> f64 {
+    a.m[0] * (a.m[5] * a.m[10] - a.m[6] * a.m[9]) - a.m[1] * (a.m[4] * a.m[10] - a.m[6] * a.m[8])
+        + a.m[2] * (a.m[4] * a.m[9] - a.m[5] * a.m[8])
+}
+
+/// Small deterministic RNG (PCG32).
+@derive(Copy)
+pub struct Rng {
+    state: u64,
+    inc: u64,
+    /// Low-discrepancy mode state.
+    key: u32,
+    idx: u32,
+    dim: u32,
+    /// Per pair of dimensions, the pixel's scrambles (which don't depend on the sample): the
+    /// index shuffle, then the seeds of the first and second point. In lanes, for two rounds.
+    seeds: [[u32; 24]; 2],
+    /// The points of this round, first and second, with their bytes swapped.
+    now: [[u32; 8]; 2],
+}
+
+const LD: u32 = 24;
+
+pub fn rev32(x: u32) -> u32 {
+    x.reverse_bits()
+}
+
+@overflow(wrap)
+pub fn hash32(x0: u32) -> u32 {
+    let x = x0
+    x ^= x >> 16
+    x = x.wrapping_mul(0x7feb_352d)
+    x ^= x >> 15
+    x = x.wrapping_mul(0x846c_a68b)
+    x ^ (x >> 16)
+}
+
+/// Laine-Karras hash of v + seed, with the bits of each byte reversed after it.
+@inline(always)
+@overflow(wrap)
+fn lk(v0: u32, seed: u32) -> u32 {
+    let v = v0 + seed
+    v ^= v * 0x6c50_b47c
+    v ^= v * 0xb82f_1e52
+    v ^= v * 0xc7af_e638
+    v ^= v * 0x8d22_f6e6
+    let a = ((v & 0x5555_5555) << 1) | ((v >> 1) & 0x5555_5555)
+    let b = ((a & 0x3333_3333) << 2) | ((a >> 2) & 0x3333_3333)
+    ((b & 0x0f0f_0f0f) << 4) | ((b >> 4) & 0x0f0f_0f0f)
+}
+
+/// `hash32` in lanes.
+@inline(always)
+@overflow(wrap)
+fn hashes(x0: u32) -> u32 {
+    let x = x0
+    x ^= x >> 16
+    x *= 0x7feb_352d
+    x ^= x >> 15
+    x *= 0x846c_a68b
+    x ^ (x >> 16)
+}
+
+@overflow(wrap)
+pub fn Rng.new(seed: u64, stream: u64) -> Rng {
+    let r = Rng {
+        state: 0,
+        inc: (stream << 1) | 1,
+        key: ((seed ^ (seed >> 32)) & 0xffff_ffff).to_u32(),
+        idx: 0,
+        dim: LD,
+        seeds: [[0u32; 24]; 2],
+        now: [[0u32; 8]; 2],
+    }
+    let q = 0u64
+    while q < 2 {
+        let d = (q * 16).to_u32()
+        let lane = 0u64
+        while lane < 8 {
+            let dv = d + (lane * 2).to_u32()
+            let ps = hashes(r.key ^ hashes(dv))
+            r.seeds[q][lane] = ps
+            r.seeds[q][8 + lane] = hashes(ps)
+            r.seeds[q][16 + lane] = hashes(ps ^ 0x5bd1_e995)
+            lane += 1
+        }
+        q += 1
+    }
+    r.next_u32()
+    r.state = r.state.wrapping_add(seed)
+    r.next_u32()
+    r
+}
+@overflow(wrap)
+pub fn Rng.next_u32(mut r: Rng) -> u32 {
+    let old = r.state
+    r.state = old.wrapping_mul(6364136223846793005).wrapping_add(r.inc)
+    let xorshifted = ((((old >> 18) ^ old) >> 27) & 0xffff_ffff).to_u32()
+    let rot = (old >> 59).to_u32()
+    if rot == 0 {
+        xorshifted
+    } else {
+        (xorshifted >> rot) | (xorshifted << (32 - rot))
+    }
+}
+/// Starts sample `i` of a pixel in low-discrepancy mode.
+pub fn Rng.start(mut r: Rng, i: u32) {
+    r.idx = rev32(i)
+    r.dim = 0
+}
+/// The points of the next 16 dimensions: many paths use most of the first.
+@inline(never)
+@overflow(wrap)
+fn Rng.round(mut r: Rng, k: u64) {
+    let q = k % 2
+    let lane = 0u64
+    while lane < 8 {
+        // Shuffle the sample index per pixel and pair, then scramble both points.
+        let zz = lk(r.idx, r.seeds[q][lane]).swap_bytes()
+        // Second Sobol dimension (Pascal matrix): bit k of the reversed result is the
+        // XOR of index bits j with k a subset of j, a superset transform over 5 bits.
+        let yy = zz
+        yy ^= (yy >> 1) & 0x5555_5555u32
+        yy ^= (yy >> 2) & 0x3333_3333u32
+        yy ^= (yy >> 4) & 0x0f0f_0f0fu32
+        yy ^= (yy >> 8) & 0x00ff_00ffu32
+        yy ^= yy >> 16
+        r.now[0][lane] = lk(zz, r.seeds[q][8 + lane])
+        r.now[1][lane] = lk(yy, r.seeds[q][16 + lane])
+        lane += 1
+    }
+}
+@inline(never)
+@overflow(wrap)
+pub fn Rng.f(mut r: Rng) -> f64 {
+    let d = r.dim.to_u64()
+    let u = if d < LD.to_u64() {
+        if d % 16 == 0 {
+            r.round(d / 16)
+        }
+        r.dim = r.dim + 1
+        r.now[d % 2][(d / 2) % 8].swap_bytes()
+    } else {
+        r.next_u32()
+    }
+    u.to_f64() * 2.3283064365386963e-10
+}
+
+/// Order-preserving u64 key for an f64 (-0.0 and 0.0 map to the same key).
+pub fn fkey(x: f64) -> u64 {
+    let b = (x + 0.0).to_bits()
+    if b >> 63 == 1 {
+        b ^ 0xffff_ffff_ffff_ffffu64
+    } else {
+        b | (1u64 << 63)
+    }
+}
+
+/// Pack an ordered pair of u32 into one sortable u64 key.
+pub fn pkey(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+/// The key of the edge between a and b, whichever way it runs.
+@inline(never)
+pub fn ekey(a: u32, b: u32) -> u64 {
+    if a < b {
+        pkey(a, b)
+    } else {
+        pkey(b, a)
+    }
+}
+
+/// 0, 1, ..., n - 1.
+@inline(never)
+pub fn iota(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    let i = 0
+    while i < n {
+        v.push(i)
+        i += 1
+    }
+    v
+}
+
+/// `reverse`, out of line and one by one.
+@inline(never)
+pub fn back<T>(mut v: Vec<T>) {
+    let i = 0u64
+    let j = v.len()
+    while i + 1 < j {
+        j -= 1
+        v.swap(i, j)
+        i += 1
+    }
+}
+
+/// Drops `x` here, out of line.
+@inline(always)
+pub fn discard<T>(move x: T) {
+    let _ = x
+}
+
+/// The same for what has no empty state, or is a single word.
+@inline(never)
+pub fn let_go<T>(move x: T) {
+    let _ = x
+}
+
+/// Empties `x` to its default.
+@inline(never)
+pub fn empty<T: std.Default + std.Storable>(mut x: T) {
+    let _ = std.mem.take(mut x)
+}
+
+/// `*place = x`, with the old value freed out of line.
+@inline(always)
+pub fn renew<T: std.Storable>(mut place: T, move x: T) {
+    let old = std.mem.replace(mut place, move x)
+    let _ = old
+}
+
+/// The same for what has no empty state, or is a single word.
+@inline(always)
+pub fn replace_by<T: std.Storable>(mut place: T, move x: T) {
+    let old = std.mem.replace(mut place, move x)
+    let _ = old
+}
+
+/// `v.remove(i)`, by single steps.
+@inline(never)
+pub fn cut_out<T>(mut v: Vec<T>, i: u64) -> Option<T> {
+    let k = i + 1
+    while k < v.len() {
+        v.swap(k - 1, k)
+        k += 1
+    }
+    v.try_pop()
+}
+
+/// `vec![x]`, by a call.
+@inline(never)
+pub fn one<T: ?Discard>(move x: T) -> Vec<T> {
+    let v: Vec<T> = Vec.new<T>()
+    v.push(x)
+    v
+}
+
+/// `Vec::with_capacity`, by a call.
+@inline(never)
+pub fn room<T: ?Discard>(n: u64) -> Vec<T> {
+    Vec.with_capacity<T>(n)
+}
+
+/// `vec![v; n]`: one small loop instead of the standard library's zeroing paths.
+@inline(never)
+pub fn filled<T: Copy>(n: u64, move v: T) -> Vec<T> {
+    let out: Vec<T> = room<T>(n)
+    while out.len() < n {
+        out.push(v.clone())
+    }
+    out
+}
+
+/// `vec![Vec::new(); n]` for index lists, as a plain loop.
+@inline(never)
+pub fn lists(n: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = room<Vec<u32>>(n)
+    while out.len() < n {
+        out.push(Vec.new<u32>())
+    }
+    out
+}
+
+/// `filled` for 32-bit numbers, of which there can be many.
+@inline(never)
+pub fn filled32(n: u64, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = room<u32>(n)
+    while out.len() < n {
+        out.push(v)
+    }
+    out
+}
+
+/// 0, 1, ..., n - 1 as face indices.
+@inline(never)
+pub fn iota32(n: u32) -> Vec<u32> {
+    let v: Vec<u32> = room<u32>(n.to_u64())
+    let i: u32 = 0
+    while i < n {
+        v.push(i)
+        i += 1
+    }
+    v
+}
+
+/// The bits in which some of `keys` differ, as ranges (first, count): those of the low half of the
+/// keys and those of the high half.
+@inline(never)
+fn bit_range(d: u64, from: u32) -> (u32, u32) {
+    if d == 0 {
+        (0u32, 0u32)
+    } else {
+        let lo = d.trailing_zeros().to_u32()
+        let hi = 64u32 - d.leading_zeros().to_u32()
+        (from + lo, hi - lo)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn varying(keys: Vec<u64>) -> [(u32, u32); 2] {
+    let first = keys[0]
+    let diff = 0u64
+    for k in keys {
+        diff |= k ^ first
+    }
+    [bit_range(diff & 0xffff_ffff, 0), bit_range(diff >> 32, 32)]
+}
+
+/// Sorts `v` by the `bits` bits of each key from bit `from` up, a digit at a time from the lowest
+/// (LSD radix sort). Equal ones keep their order. `t` is as long as `v`; what is in it is lost.
+@inline(never)
+@overflow(wrap)
+fn radix(mut v: Vec<u64>, mut t: Vec<u64>, from0: u32, bits: u32) {
+    let from = from0
+    // There are about as many digits as keys, at most 14 bits of them.
+    let most0 = 64u32 - v.len().leading_zeros().to_u32()
+    let most1 = if most0 < 14u32 { most0 } else { 14u32 }
+    let most = if most1 > 1u32 { most1 } else { 1u32 }
+    let left = (bits + most - 1) / most
+    let end = from + bits
+    while left > 0 {
+        let width = (end - from + left - 1) / left
+        let size = 1u64 << width
+        let mask = size - 1
+        let sh = from & 63
+        let count = filled32(size, 0)
+        for k in v {
+            let d = (k >> sh) & mask
+            count[d] = count[d] + 1
+        }
+        let sum = 0u32
+        let c = 0u64
+        while c < size {
+            let n = count[c]
+            count[c] = sum
+            sum += n
+            c += 1
+        }
+        for k in v {
+            let d = (k >> sh) & mask
+            let p = count[d]
+            t[p.to_u64()] = k
+            count[d] = p + 1
+        }
+        std.mem.swap(mut v, mut t)
+        from += width
+        left -= 1
+    }
+}
+
+/// Sorts `idx` by the `bits` bits of its keys from bit `s0` up; with `both`, those from bit `low`
+/// of them up are the bits of the key from bit `s1` up.
+@inline(never)
+@overflow(wrap)
+fn order_by(
+    keys: Vec<u64>,
+    s0: u32,
+    bits: u32,
+    s1: u32,
+    low: u32,
+    both: bool,
+    mut idx: Vec<u64>,
+    mut v: Vec<u64>,
+    mut t: Vec<u64>,
+) {
+    let mask = (1u64 << (low & 63)) - 1
+    let j = 0u64
+    while j < idx.len() {
+        let i = idx[j]
+        let k = keys[i]
+        let high = if both { (k >> (s1 & 63)) << (low & 63) } else { 0u64 }
+        v[j] = ((high | ((k >> (s0 & 63)) & mask)) << 32) | i
+        j += 1
+    }
+    radix(mut v, mut t, 32, bits)
+    idx.clear()
+    for x in v {
+        idx.push(x & 0xffff_ffff)
+    }
+}
+
+/// Stable sort permutation: the indices of `keys` in ascending key order. Insertion sort for short
+/// lists, a radix sort otherwise; no generic sort instantiations, which keeps the binary small.
+@inline(never)
+@overflow(wrap)
+pub fn sort_order(keys: Vec<u64>) -> Vec<u64> {
+    let n = keys.len()
+    let idx = iota(n)
+    if n <= 32 {
+        let i = 1u64
+        while i < n {
+            let x = idx[i]
+            let kx = keys[x]
+            let j = i
+            while j > 0 && keys[idx[j - 1]] > kx {
+                idx[j] = idx[j - 1]
+                j -= 1
+            }
+            idx[j] = x
+            i += 1
+        }
+        return idx
+    }
+    // The bits that vary with the index below them. If those are more than 32, first the low half of
+    // the keys, then the high half.
+    let v: Vec<u64> = keys.clone()
+    let t: Vec<u64> = keys.clone()
+    let r = varying(keys)
+    let s0 = r[0].0
+    let b0 = r[0].1
+    let s1 = r[1].0
+    let b1 = r[1].1
+    let one_pass = b0 + b1 <= 32
+    order_by(keys, s0, if one_pass { b0 + b1 } else { b0 }, s1, b0, one_pass, mut idx, mut v, mut t)
+    if !one_pass {
+        order_by(keys, s1, b1, 0, 32, false, mut idx, mut v, mut t)
+    }
+    idx
+}
+
+/// Sorts u64 keys ascending in place: insertion sort for short lists, a radix sort otherwise.
+@inline(never)
+@overflow(wrap)
+pub fn sort_keys(mut v: Vec<u64>) {
+    let n = v.len()
+    if n <= 32 {
+        let i = 1u64
+        while i < n {
+            let x = v[i]
+            let j = i
+            while j > 0 && v[j - 1] > x {
+                v[j] = v[j - 1]
+                j -= 1
+            }
+            v[j] = x
+            i += 1
+        }
+        return
+    }
+    // Each pass writes all of t, so a copy does instead of zeros.
+    let t: Vec<u64> = v.clone()
+    let r = varying(v)
+    let k = 0u64
+    while k < 2 {
+        radix(mut v, mut t, r[k].0, r[k].1)
+        k += 1
+    }
+}
+
+/// Sort and dedup u64 keys in place.
+@inline(never)
+pub fn sort_dedup(mut v: Vec<u64>) {
+    sort_keys(mut v)
+    let n = 0u64
+    let i = 0u64
+    while i < v.len() {
+        let k = v[i]
+        if n == 0 || v[n - 1] != k {
+            v[n] = k
+            n += 1
+        }
+        i += 1
+    }
+    v.truncate(n)
+}
+
+/// Sort and dedup small u32 lists (insertion sort; falls back for long ones).
+pub fn sort_dedup_u32(mut v: Vec<u32>) {
+    let n = v.len()
+    if n > 32 {
+        let ks: Vec<u64> = room<u64>(n)
+        for x in v {
+            ks.push(x.to_u64())
+        }
+        sort_dedup(mut ks)
+        v.clear()
+        for k in ks {
+            v.push(k.to_u32())
+        }
+        return
+    }
+    let i = 1u64
+    while i < n {
+        calm()
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+    let m = 0u64
+    let i = 0u64
+    while i < v.len() {
+        calm()
+        let x = v[i]
+        if m == 0 || v[m - 1] != x {
+            v[m] = x
+            m += 1
+        }
+        i += 1
+    }
+    v.truncate(m)
+}
+
+/// Does nothing, by a call: a loop with it is not unrolled or widened.
+@inline(never)
+pub fn calm() {}
+
+/// `b`, by a call: a loop that asks for what stays the same in it is not made twice, once for each
+/// answer.
+@inline(never)
+pub fn ask(b: bool) -> bool {
+    b
+}
+
+test "math basics" {
+    let a = vf(1.0, 0.0, 0.0)
+    let b = vf(0.0, 1.0, 0.0)
+    let c = a.cross(b)
+    assert c.x == 0.0 && c.y == 0.0 && c.z == 1.0
+    assert a.dot(b) == 0.0
+    let m = Mat.rot_z(deg(90.0))
+    let p = m.point(a)
+    assert p.x.abs() < 1e-12 && (p.y - 1.0).abs() < 1e-12
+}

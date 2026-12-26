@@ -1,0 +1,111 @@
+// How far two parts are from each other, as they are and while one of them moves.
+
+namespace bob.gauge
+
+/// How near the segments p to q and r to s come between their ends, or a lot.
+@inline(never)
+fn between(p: bob.math.V3, q: bob.math.V3, r: bob.math.V3, s: bob.math.V3) -> f64 {
+    let d = q.sub(p)
+    let e = s.sub(r)
+    let w = p.sub(r)
+    let dd = d.len2()
+    let ee = e.len2()
+    let de = d.dot(e)
+    let m = dd * ee - de * de
+    let t = (de * e.dot(w) - ee * d.dot(w)) / m
+    let u = (dd * e.dot(w) - de * d.dot(w)) / m
+    if m > dd * ee * 1e-12 && t > 0.0 && t < 1.0 && u > 0.0 && u < 1.0 {
+        w.add(d.mul(t)).sub(e.mul(u)).len()
+    } else {
+        1e300
+    }
+}
+
+/// How near the edges of two triangles come between their ends, or a lot.
+@inline(never)
+pub fn rims(t: (bob.math.V3, bob.math.V3, bob.math.V3), u: (bob.math.V3, bob.math.V3, bob.math.V3)) -> f64 {
+    let ta: [bob.math.V3; 3] = [t.0, t.1, t.2]
+    let ua: [bob.math.V3; 3] = [u.0, u.1, u.2]
+    let best = 1e300
+    let i = 0u64
+    while i < 3 {
+        let j = 0u64
+        while j < 3 {
+            best = bob.math.fmin(best, between(ta[i], ta[(i + 1) % 3], ua[j], ua[(j + 1) % 3]))
+            j += 1
+        }
+        i += 1
+    }
+    best
+}
+
+/// How the moving part is moved: slid along a direction, or turned about an axis through a point.
+@derive(Copy)
+pub enum Motion {
+    Slide { dir: bob.math.V3 },
+    Turn { origin: bob.math.V3, axis: bob.math.V3 },
+}
+
+/// Where `m` takes the corner p at way t: metres along for a slide, degrees round for a turn.
+@inline(never)
+pub fn Motion.at(m: Motion, p: bob.math.V3, t: f64) -> bob.math.V3 {
+    match m {
+        .Slide { dir } => p.add(dir.mul(t)),
+        .Turn { origin, axis } => origin.add(bob.rig.Quat.about(axis, t).turn(p.sub(origin))),
+    }
+}
+
+/// The least distance between two parts: 0 where they touch, a millionth below it where they share
+/// room.
+@inline(never)
+pub fn gap(a: bob.mesh.Mesh, b: bob.mesh.Mesh) -> f64 {
+    let ab = a.bbox()
+    let bb = b.bbox()
+    let al = ab.0
+    let ah = ab.1
+    let bl = bb.0
+    let bh = bb.1
+    if bob.csg.boxes_overlap(al, ah, bl, bh, 0.0) {
+        let both = bob.csg.boolean(a, b, bob.csg.Op.Intersect)
+        let least = bob.math.fmin(al.to(ah), bl.to(bh))
+        let v = both.volume()
+        bob.math.let_go(move both)
+        if v > least * least * least * 1e-12 {
+            return -1e-6
+        }
+    }
+    let p = a.tri_mesh()
+    let q = b.tri_mesh()
+    let d = bob.lang.clearance(p, q, 1e300, 0.0)
+    bob.math.let_go(move p)
+    bob.math.let_go(move q)
+    d
+}
+
+/// The least gap between b and a while `motion` moves the corners of a, in `steps` steps up to `end` and,
+/// with `more`, that much farther both ways; and where it was. The first place that is no gap ends it.
+pub fn gap_on_way(a: bob.mesh.Mesh, b: bob.mesh.Mesh, end: f64, steps: u64, more: f64, motion: Motion) -> (f64, f64) {
+    let range = if end < 0.0 { -more } else { more }
+    let best: (f64, f64) = (1e300, 0.0)
+    let i = 0u64
+    while i < steps + 3 {
+        let t = if i == 0 { -range } else if i > steps + 1 { end + range } else { end * (i - 1).to_f64() / steps.to_f64() }
+        let mesh = a.dup()
+        let vi = 0u64
+        while vi < mesh.verts.len() {
+            bob.math.calm()
+            mesh.verts[vi] = motion.at(mesh.verts[vi], t)
+            vi += 1
+        }
+        let d = gap(mesh, b)
+        bob.math.let_go(move mesh)
+        if d < best.0 {
+            best = (d, t)
+        }
+        if d <= 0.0 {
+            break
+        }
+        i += 1
+    }
+    best
+}

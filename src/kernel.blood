@@ -1,0 +1,159 @@
+// Bob's kernel: the parts whose results other programs rely on.
+//
+// - `is_closed` is the check behind "watertight: ok".
+// - `glb` lays out a glTF binary container exactly as the glTF 2.0 specification says.
+//
+// The Rattle `requires`/`ensures` contracts and `.antt` proofs do not translate to Blood; the
+// algorithms below are the same definitions the proofs are about.
+
+namespace bob.kernel
+
+/// One directed edge from `a` to `b`, as a single number, so that edges sort and compare as integers.
+@inline(always)
+pub fn pack(a: u32, b: u32) -> u64 {
+    a.to_u64() * 4294967296 + b.to_u64()
+}
+
+/// The same edge, run the other way.
+@inline(always)
+pub fn flip(edge: u64) -> u64 {
+    (edge % 4294967296) * 4294967296 + edge / 4294967296
+}
+
+/// The three directed edges of each triangle, in order.
+pub fn edges(tris: [[u32; 3]]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for t in tris {
+        out.push(pack(t[0], t[1]))
+        out.push(pack(t[1], t[2]))
+        out.push(pack(t[2], t[0]))
+    }
+    out
+}
+
+/// Whether every corner of every triangle names one of the first `vertex_count` vertices.
+pub fn in_range(tris: [[u32; 3]], vertex_count: u32) -> bool {
+    for t in tris {
+        if t[0] >= vertex_count || t[1] >= vertex_count || t[2] >= vertex_count {
+            return false
+        }
+    }
+    true
+}
+
+/// For each of `count` vertices, where the edges that leave it start in `sorted`.
+fn starts(sorted: Vec<u64>, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = bob.math.filled(count, 0u64)
+    let i = sorted.len()
+    while i > 0 {
+        i -= 1
+        let at = sorted[i] / 4294967296
+        if at < count {
+            out[at] = i
+        }
+    }
+    out
+}
+
+/// Whether the edge at `next[v]` is `key`, an edge that leaves v; the next call looks one further.
+fn meets(sorted: Vec<u64>, mut next: Vec<u64>, key: u64) -> bool {
+    let at = key / 4294967296
+    if at < next.len() {
+        let i = next[at]
+        if i >= sorted.len() {
+            return false
+        }
+        next[at] = i + 1
+        sorted[i] == key
+    } else {
+        false
+    }
+}
+
+/// Whether the triangles form closed, edge-manifold surfaces over the first `vertex_count` vertices.
+pub fn is_closed(tris: [[u32; 3]], vertex_count: u32) -> bool {
+    if !in_range(tris, vertex_count) {
+        return false
+    }
+    let keys = edges(tris)
+    keys.sort_unstable()
+    let i = 1
+    while i < keys.len() {
+        if keys[i - 1] == keys[i] {
+            return false
+        }
+        i += 1
+    }
+    let next = starts(keys, vertex_count.to_u64())
+    let j = 0
+    while j < keys.len() {
+        let back = flip(keys[j])
+        if back == keys[j] || !meets(keys, mut next, back) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+// ------------------------------------------------------------------------------------------------
+// The glTF binary container
+
+/// `value` as four bytes, lowest first.
+fn push_u32(mut out: Vec<u8>, value: u32) {
+    let b: [u8; 4] = [(value % 256).to_u8(), (value / 256 % 256).to_u8(), (value / 65536 % 256).to_u8(), (value / 16777216).to_u8()]
+    out.push_bytes(b)
+}
+
+/// Appends `fill` until the length is a multiple of four.
+fn pad(mut bytes: Vec<u8>, fill: u8) {
+    while bytes.len() % 4 != 0 {
+        bytes.push(fill)
+    }
+}
+
+/// A GLB file: the 12-byte header, padded JSON, and a zero-padded BIN chunk when nonempty.
+/// Returns `None` if the file would pass the format's limit of 2^32 - 1 bytes.
+pub fn glb(mut json: Vec<u8>, mut bin: Vec<u8>) -> Option<Vec<u8>> {
+    if json.len() > 4000000000 || bin.len() > 4000000000 {
+        return .None
+    }
+    pad(mut json, 32)
+    pad(mut bin, 0)
+    let has_bin = bin.len() != 0
+    let bin_bytes = if has_bin { 8 + bin.len() } else { 0 }
+    let total = 12 + 8 + json.len() + bin_bytes
+    if total > 4294967295 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    push_u32(mut out, 0x46546C67)
+    push_u32(mut out, 2)
+    push_u32(mut out, total.to_u32())
+    push_u32(mut out, json.len().to_u32())
+    push_u32(mut out, 0x4E4F534A)
+    let i = 0
+    while i < json.len() {
+        out.push(json[i])
+        i += 1
+    }
+    if !has_bin {
+        return .Some(out)
+    }
+    push_u32(mut out, bin.len().to_u32())
+    push_u32(mut out, 0x004E4942)
+    let i = 0
+    while i < bin.len() {
+        out.push(bin[i])
+        i += 1
+    }
+    .Some(out)
+}
+
+test "kernel closed cube check basics" {
+    // Two triangles forming a degenerate double-sided sheet: edges match in reverse.
+    let tris: [[u32; 3]; 2] = [[0, 1, 2], [0, 2, 1]]
+    assert is_closed(tris, 3)
+    assert pack(1, 2) == 4294967298
+    assert flip(pack(1, 2)) == pack(2, 1)
+}

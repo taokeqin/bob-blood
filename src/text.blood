@@ -1,0 +1,1423 @@
+// Building strings piece by piece.
+
+namespace bob.text
+
+/// A piece is taken by value, so a literal is passed in registers rather than through a static
+/// pointer to it.
+pub trait Piece {
+    fn put_to(x: Self, mut out: str)
+}
+
+impl Piece for str {
+    fn put_to(x: Self, mut out: str) { out.push(x) }
+}
+impl Piece for f64 {
+    fn put_to(x: Self, mut out: str) { out.push_f64_shortest_compact(x) }
+}
+impl Piece for u64 {
+    fn put_to(x: Self, mut out: str) { std.text.push_u64(mut out, x) }
+}
+impl Piece for u32 {
+    fn put_to(x: Self, mut out: str) { std.text.push_u64(mut out, x.to_u64()) }
+}
+impl Piece for i64 {
+    fn put_to(x: Self, mut out: str) { std.text.push_i64(mut out, x) }
+}
+impl Piece for i32 {
+    fn put_to(x: Self, mut out: str) { std.text.push_i64(mut out, x.to_i64()) }
+}
+impl Piece for bool {
+    fn put_to(x: Self, mut out: str) { out.push(if x { "true" } else { "false" }) }
+}
+impl Piece for (u64, u64) {
+    fn put_to(x: Self, mut out: str) {
+        std.text.push_u64(mut out, x.0)
+        out.push(",")
+        std.text.push_u64(mut out, x.1)
+    }
+}
+
+/// A number with a fixed count of decimals, as `{:.N}` writes it.
+@derive(Copy)
+pub struct Fixed {
+    pub v: f64,
+    pub prec: u64,
+}
+
+pub fn fixed(v: f64, prec: u64) -> Fixed { Fixed { v, prec } }
+
+impl Piece for Fixed {
+    fn put_to(x: Self, mut out: str) {
+        put_fixed(x.v, x.prec, mut out)
+    }
+}
+
+/// A quoted JSON string: `"`, `\` and control characters escaped, with `.1` newlines and tabs
+/// as \n and \t.
+pub struct Quoted {
+    pub s: str,
+    pub ctl: bool,
+}
+
+pub fn quoted(s: str, ctl: bool) -> Quoted from {} { Quoted { s: s.clone(), ctl } }
+
+impl Piece for Quoted {
+    fn put_to(q: Self, mut out: str) {
+        let s = q.s
+        let ctl = q.ctl
+        out.push("\"")
+        let from = 0u64
+        let i = 0u64
+        while i < s.len() {
+            let c = s.byte(i)
+            let esc = match c {
+                34u8 => "\\\"",
+                92u8 => "\\\\",
+                10u8 if ctl => "\\n",
+                9u8 if ctl => "\\t",
+                _ => "",
+            }
+            if !esc.is_empty() || c < 32 {
+                out.push(s[from..i])
+                out.push(esc)
+                if esc.is_empty() {
+                    out.push(if c < 16 { "\\u000" } else { "\\u001" })
+                    let hex = "0123456789abcdef"
+                    out.push(hex[(c & 15).to_u64()..(c & 15).to_u64() + 1])
+                }
+                from = i + 1
+            }
+            i += 1
+        }
+        out.push(s[from..s.len()])
+        out.push("\"")
+    }
+}
+
+/// A comma, unless the output is still empty or a bracket was just opened: the separator of a list
+/// being built.
+pub struct Sep {}
+
+pub fn sep() -> Sep { Sep {} }
+
+impl Piece for Sep {
+    fn put_to(x: Self, mut out: str) {
+        if !out.is_empty() {
+            let last = out.byte(out.len() - 1)
+            if last != 91u8 && last != 123u8 {
+                out.push(",")
+            }
+        }
+    }
+}
+
+/// A text made by `t!`: in Blood a text is held directly instead of squeezed into byte pairs.
+pub struct Tight {
+    pub b: str,
+}
+
+pub fn tight(s: str) -> Tight from {} { Tight { b: s.clone() } }
+pub fn Tight.new(s: str) -> Tight { Tight { b: s.clone() } }
+
+impl Piece for Tight {
+    @inline(never)
+    fn put_to(t: Self, mut out: str) {
+        out.push(t.b.clone())
+    }
+}
+
+pub fn Tight.text(t: Tight) -> str {
+    t.b.clone()
+}
+
+/// The text, as an error.
+pub fn Tight.fail(t: Tight) -> str {
+    bob.text.fail(t.b.clone())
+}
+
+/// Where message `s` is in all of them, and above that, how long it is.
+pub fn message(s: str) -> u32 {
+    let all = bob.packed.MESSAGES
+    let i = 0u64
+    let k = 0u64
+    while k < s.len() && i + k < all.len() {
+        if all.byte(i + k) == s.byte(k) {
+            k += 1
+        } else {
+            i += 1
+            k = 0
+        }
+    }
+    if i < 65536u64 && k < 32768u64 {
+        i.to_u32() | (k.to_u32() << 16)
+    } else {
+        0u32
+    }
+}
+
+/// A text made by `m!`: an offset and length into the packed messages.
+pub struct Packed {
+    pub id: u32,
+}
+
+pub fn packed(s: str) -> Packed from {} { Packed { id: message(s) } }
+pub fn Packed.new(s: str) -> Packed { Packed { id: message(s) } }
+
+impl Piece for Packed {
+    @inline(never)
+    fn put_to(p: Self, mut out: str) {
+        let from = (p.id & 0xffff).to_u64()
+        let len = (p.id >> 16).to_u64()
+        let all = bob.packed.MESSAGES
+        if from + len <= all.len() {
+            out.push(all[from..from + len].clone())
+        }
+    }
+}
+
+pub fn Packed.text(p: Packed) -> str {
+    let from = (p.id & 0xffff).to_u64()
+    let len = (p.id >> 16).to_u64()
+    let all = bob.packed.MESSAGES
+    if from + len <= all.len() {
+        all[from..from + len].clone()
+    } else {
+        ""
+    }
+}
+
+/// The text, as an error.
+pub fn Packed.fail(p: Packed) -> str {
+    Packed.text(p)
+}
+
+/// What went wrong: in Blood an owned string is already one word, so `Fail` and `Words` are `str`.
+/// Inside this namespace call `bob.text.fail`, since bare `fail` is a keyword.
+@inline(never)
+pub fn fail(s: str) -> str {
+    s.clone()
+}
+
+/// The same helper under a name that is not a keyword.
+@inline(never)
+pub fn fail_text(s: str) -> str {
+    s.clone()
+}
+
+@inline(never)
+pub fn no_words() -> str {
+    ""
+}
+
+/// `n` in decimal, with zeros in front up to `width` places.
+@inline(never)
+pub fn put_digits(n: u64, width: u64, mut out: str) {
+    let buf: [u8; 20] = [48u8; 20]
+    let v = n
+    let i = 20u64
+    while v > 0 || (20 - i) < width && i > 0 {
+        i -= 1
+        buf[i] = 48u8 + (v % 10).to_u8()
+        v /= 10
+    }
+    while i < 20 {
+        out.push_byte(buf[i])
+        i += 1
+    }
+}
+
+@inline(never)
+pub fn put_u64(n: u64, mut out: str) { std.text.push_u64(mut out, n) }
+@inline(never)
+pub fn put_i64(n: i64, mut out: str) { std.text.push_i64(mut out, n) }
+@inline(never)
+pub fn put_f64(x: f64, mut out: str) { std.text.push_f64_shortest_compact(mut out, x) }
+@inline(never)
+pub fn put_fixed(x: f64, prec: u64, mut out: str) {
+    std.text.push_f64_ties_even(mut out, x, (if prec > 18 { 18 } else { prec }).to_u8())
+}
+
+pub fn is(a: str, b: str) -> bool { a == b }
+
+/// The same with the lengths compared in line, for loops over many names.
+@inline(always)
+pub fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    if a.len() > 0 && a.byte(a.len() - 1) != b.byte(b.len() - 1) { return false }
+    return is(a, b)
+}
+
+pub fn has(hay: str, pat: str) -> bool { hay.contains(pat) }
+
+/// Whether `s` starts with `p`.
+@inline(never)
+pub fn starts(s: str, p: str) -> bool {
+    s.starts_with(p)
+}
+
+/// Whether `s` ends with `p`.
+@inline(never)
+pub fn ends(s: str, p: str) -> bool {
+    s.ends_with(p)
+}
+
+fn is_gap(s: str, i: u64) -> bool {
+    let c = s.byte(i)
+    (c >= 9u8 && c <= 13u8) || c == 32u8
+}
+
+/// The next word of `s` from byte `i` on, which then is the one after it: "" at the end.
+@inline(never)
+pub fn word(s: str, mut i: u64) -> str {
+    while i < s.len() && is_gap(s, i) { i += 1 }
+    let from = i
+    while i < s.len() && !is_gap(s, i) { i += 1 }
+    s[from..i].clone()
+}
+
+/// Word `k` of `s`, "" if it has none.
+@inline(never)
+pub fn nth(s: str, k: u64) -> str {
+    let i = 0u64
+    let n = 0u64
+    while n < k {
+        while i < s.len() && is_gap(s, i) { i += 1 }
+        while i < s.len() && !is_gap(s, i) { i += 1 }
+        n += 1
+    }
+    while i < s.len() && is_gap(s, i) { i += 1 }
+    let from = i
+    while i < s.len() && !is_gap(s, i) { i += 1 }
+    s[from..i].clone()
+}
+
+/// `s` without the space around it, if it is one word.
+@inline(never)
+pub fn trim(s: str) -> str {
+    if nth(s, 1).is_empty() { nth(s, 0) } else { s.clone() }
+}
+
+/// What stands after the last `c` in `s`, or all of it.
+@inline(never)
+pub fn after(s: str, c: u8) -> str {
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) != c {
+        i -= 1
+    }
+    s[i..].clone()
+}
+
+/// `String::from(s)`, made in one shared place rather than with an allocation inlined at each call.
+@inline(never)
+pub fn st(s: str) -> str from {} { s.clone() }
+
+@inline(never)
+pub fn lower(s: str) -> str from {} { std.text.ascii_lower_str(s) }
+
+/// Which of the words of `list`, split by spaces, `w` is, or `u64.MAX`.
+@inline(never)
+pub fn which(w: str, list: str) -> u64 {
+    let i = 0u64
+    let at = 0u64
+    let done = false
+    while !done {
+        while at < list.len() && list.byte(at) <= 32u8 { at += 1 }
+        let start = at
+        while at < list.len() && list.byte(at) > 32u8 { at += 1 }
+        if at == start { return std.u64.MAX }
+        if at - start == w.len() && list[start..at] == w { return i }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+/// Whether `w` is one of the words of `list`.
+@inline(never)
+pub fn among(w: str, list: str) -> bool { which(w, list) != std.u64.MAX }
+
+/// Where `pat` first occurs in `hay` at or after byte `from`.
+@inline(never)
+pub fn find(hay: str, pat: str, from: u64) -> Option<u64> {
+    if from > hay.len() { return .None }
+    let r = hay.find_from(pat, from) ?? std.u64.MAX
+    if r == std.u64.MAX { .None } else { .Some(r) }
+}
+
+/// A whole number from an optional `+` and ASCII digits, as `parse::<usize>` reads it.
+@inline(never)
+pub fn parse_usize(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let i = 0u64
+    if s.byte(0) == 43u8 {
+        i = 1
+        if i >= s.len() { return .None }
+    }
+    let n = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+        i += 1
+    }
+    .Some(n)
+}
+
+/// A signed whole number from optional `+`/`-` and ASCII digits.
+@inline(never)
+pub fn parse_i64(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let neg = false
+    let from = 0u64
+    if s.byte(0) == 45u8 { neg = true; from = 1 }
+    else if s.byte(0) == 43u8 { from = 1 }
+    if from >= s.len() { return .None }
+    let n = 0i64
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_i64()
+        if neg {
+            if n < (std.i64.MIN + d) / 10 { return .None }
+            n = n * 10 - d
+        } else {
+            if n > (std.i64.MAX - d) / 10 { return .None }
+            n = n * 10 + d
+        }
+        i += 1
+    }
+    .Some(n)
+}
+
+@inline(never)
+pub fn bool_word(b: bool) -> str { if b { "true" } else { "false" } }
+
+pub fn cat1<T1: Piece>(move a1: T1) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    out
+}
+
+pub fn cat2<T1: Piece, T2: Piece>(move a1: T1, move a2: T2) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    out
+}
+
+pub fn cat3<T1: Piece, T2: Piece, T3: Piece>(move a1: T1, move a2: T2, move a3: T3) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    out
+}
+
+pub fn cat4<T1: Piece, T2: Piece, T3: Piece, T4: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    out
+}
+
+pub fn cat5<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    out
+}
+
+pub fn cat6<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    out
+}
+
+pub fn cat7<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    out
+}
+
+pub fn cat8<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    out
+}
+
+pub fn cat9<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    out
+}
+
+pub fn cat10<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    out
+}
+
+pub fn cat11<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    out
+}
+
+pub fn cat12<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    out
+}
+
+pub fn cat13<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    out
+}
+
+pub fn cat14<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    out
+}
+
+pub fn cat15<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    out
+}
+
+pub fn cat16<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    out
+}
+
+pub fn cat17<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    out
+}
+
+pub fn cat18<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    out
+}
+
+pub fn cat19<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    out
+}
+
+pub fn cat20<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    out
+}
+
+pub fn cat21<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    out
+}
+
+pub fn cat22<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    out
+}
+
+pub fn cat23<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    out
+}
+
+pub fn cat24<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    out
+}
+
+pub fn cat25<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    out
+}
+
+pub fn cat26<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    out
+}
+
+pub fn cat27<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    out
+}
+
+pub fn cat28<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece, T28: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27, move a28: T28) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    Piece.put_to(a28, mut out)
+    out
+}
+
+pub fn cat29<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece, T28: Piece, T29: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27, move a28: T28, move a29: T29) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    Piece.put_to(a28, mut out)
+    Piece.put_to(a29, mut out)
+    out
+}
+
+pub fn cat30<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece, T28: Piece, T29: Piece, T30: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27, move a28: T28, move a29: T29, move a30: T30) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    Piece.put_to(a28, mut out)
+    Piece.put_to(a29, mut out)
+    Piece.put_to(a30, mut out)
+    out
+}
+
+pub fn cat31<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece, T28: Piece, T29: Piece, T30: Piece, T31: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27, move a28: T28, move a29: T29, move a30: T30, move a31: T31) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    Piece.put_to(a28, mut out)
+    Piece.put_to(a29, mut out)
+    Piece.put_to(a30, mut out)
+    Piece.put_to(a31, mut out)
+    out
+}
+
+pub fn cat32<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece, T28: Piece, T29: Piece, T30: Piece, T31: Piece, T32: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27, move a28: T28, move a29: T29, move a30: T30, move a31: T31, move a32: T32) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    Piece.put_to(a28, mut out)
+    Piece.put_to(a29, mut out)
+    Piece.put_to(a30, mut out)
+    Piece.put_to(a31, mut out)
+    Piece.put_to(a32, mut out)
+    out
+}
+
+pub fn cat33<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece, T21: Piece, T22: Piece, T23: Piece, T24: Piece, T25: Piece, T26: Piece, T27: Piece, T28: Piece, T29: Piece, T30: Piece, T31: Piece, T32: Piece, T33: Piece>(move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20, move a21: T21, move a22: T22, move a23: T23, move a24: T24, move a25: T25, move a26: T26, move a27: T27, move a28: T28, move a29: T29, move a30: T30, move a31: T31, move a32: T32, move a33: T33) -> str {
+    let out: str = ""
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+    Piece.put_to(a21, mut out)
+    Piece.put_to(a22, mut out)
+    Piece.put_to(a23, mut out)
+    Piece.put_to(a24, mut out)
+    Piece.put_to(a25, mut out)
+    Piece.put_to(a26, mut out)
+    Piece.put_to(a27, mut out)
+    Piece.put_to(a28, mut out)
+    Piece.put_to(a29, mut out)
+    Piece.put_to(a30, mut out)
+    Piece.put_to(a31, mut out)
+    Piece.put_to(a32, mut out)
+    Piece.put_to(a33, mut out)
+    out
+}
+
+pub fn put1<T1: Piece>(mut out: str, move a1: T1) {
+    Piece.put_to(a1, mut out)
+}
+
+pub fn put2<T1: Piece, T2: Piece>(mut out: str, move a1: T1, move a2: T2) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+}
+
+pub fn put3<T1: Piece, T2: Piece, T3: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+}
+
+pub fn put4<T1: Piece, T2: Piece, T3: Piece, T4: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+}
+
+pub fn put5<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+}
+
+pub fn put6<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+}
+
+pub fn put7<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+}
+
+pub fn put8<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+}
+
+pub fn put9<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+}
+
+pub fn put10<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+}
+
+pub fn put11<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+}
+
+pub fn put12<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+}
+
+pub fn put13<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+}
+
+pub fn put14<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+}
+
+pub fn put15<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+}
+
+pub fn put16<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+}
+
+pub fn put17<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+}
+
+pub fn put18<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+}
+
+pub fn put19<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+}
+
+pub fn put20<T1: Piece, T2: Piece, T3: Piece, T4: Piece, T5: Piece, T6: Piece, T7: Piece, T8: Piece, T9: Piece, T10: Piece, T11: Piece, T12: Piece, T13: Piece, T14: Piece, T15: Piece, T16: Piece, T17: Piece, T18: Piece, T19: Piece, T20: Piece>(mut out: str, move a1: T1, move a2: T2, move a3: T3, move a4: T4, move a5: T5, move a6: T6, move a7: T7, move a8: T8, move a9: T9, move a10: T10, move a11: T11, move a12: T12, move a13: T13, move a14: T14, move a15: T15, move a16: T16, move a17: T17, move a18: T18, move a19: T19, move a20: T20) {
+    Piece.put_to(a1, mut out)
+    Piece.put_to(a2, mut out)
+    Piece.put_to(a3, mut out)
+    Piece.put_to(a4, mut out)
+    Piece.put_to(a5, mut out)
+    Piece.put_to(a6, mut out)
+    Piece.put_to(a7, mut out)
+    Piece.put_to(a8, mut out)
+    Piece.put_to(a9, mut out)
+    Piece.put_to(a10, mut out)
+    Piece.put_to(a11, mut out)
+    Piece.put_to(a12, mut out)
+    Piece.put_to(a13, mut out)
+    Piece.put_to(a14, mut out)
+    Piece.put_to(a15, mut out)
+    Piece.put_to(a16, mut out)
+    Piece.put_to(a17, mut out)
+    Piece.put_to(a18, mut out)
+    Piece.put_to(a19, mut out)
+    Piece.put_to(a20, mut out)
+}
+
+
+test "text basics" {
+    let s = cat3("x", 42u64, true)
+    assert s == "x42true"
+    let q = quoted("ab", true)
+    let t = cat1(q)
+    assert t.len() == 4
+    assert t.byte(0) == 34u8 && t.byte(1) == 97u8 && t.byte(3) == 34u8
+    let f = fixed(1.25, 2)
+    assert cat1(f) == "1.25"
+    assert which("b", "a b c") == 1
+    assert find("hello", "ll", 0) == .Some(2)
+    assert same("abc", "abc") && !same("abc", "abd")
+    assert starts("hello", "he") && !starts("he", "hello")
+    assert ends("hello", "lo") && !ends("hello", "he")
+    let i = 0u64
+    assert word("  one two", mut i) == "one" && i == 5
+    assert word("  one two", mut i) == "two" && i == 9
+    assert word("  one two", mut i) == ""
+    assert nth("a b c", 1) == "b" && nth("a b", 5) == ""
+    assert trim("  one  ") == "one" && trim("a b") == "a b"
+    assert after("a/b/c", 47u8) == "c" && after("abc", 47u8) == "abc"
+    let sep_out = "["
+    put2(mut sep_out, sep(), sep())
+    assert sep_out == "["
+    put2(mut sep_out, "a", sep())
+    assert sep_out == "[a,"
+    let tight_out = cat2(tight("hi "), packed("System error"))
+    assert tight_out == "hi System error"
+    assert bob.text.fail("x") == "x"
+}

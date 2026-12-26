@@ -1,0 +1,7 @@
+/// bob-blood: Bob 1.3.1 rewritten in Blood. Upstream Rattle sources: https://github.com/Bndrwe/bob
+Package {
+    name: "bob"
+    src: "src"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    toolchain: "0.0.22"
+}

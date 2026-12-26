@@ -1,0 +1,9 @@
+// Bob: a headless 3D modeling, lighting and rendering engine for AI agents.
+
+namespace bob
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        bob.cli.run()
+    }
+}

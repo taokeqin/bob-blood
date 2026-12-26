@@ -1,0 +1,78 @@
+name: blood
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  blood-port:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          clang --version | head -1
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test the Blood project
+        run: |
+          blood check
+          blood test
+      - name: Build release binary
+        run: blood build --release --lto=full bob.main -o "$RUNNER_TEMP/bob-blood"
+      - name: Smoke test
+        run: |
+          "$RUNNER_TEMP/bob-blood" version
+          printf 'p = box(1, 1, 1)\n' | "$RUNNER_TEMP/bob-blood" eval --json - | grep -q '"watertight":true'
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bob-blood-linux-x86_64
+          path: ${{ runner.temp }}/bob-blood
+
+  upstream-drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check for new upstream Bob commits
+        run: |
+          git remote add upstream https://github.com/Bndrwe/bob.git
+          git fetch --no-tags upstream main
+          base=$(cat UPSTREAM)
+          tip=$(git rev-parse upstream/main)
+          if [ "$base" = "$tip" ]; then
+            echo "Upstream Bob is at the ported baseline \`$base\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Upstream Bob has new changes"
+              echo "Ported baseline: \`$base\`"
+              echo "Upstream main: \`$tip\`"
+              echo ""
+              git log --oneline --no-merges "$base..$tip" -- src kernel | head -80
+              echo ""
+              echo '```'
+              ./upstream_diff.sh "$base" upstream/main | head -200
+              echo '```'
+              echo "Run \`git merge upstream/main\`, update \`UPSTREAM\`, and port the changed Rattle functions per \`PORTING.md\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Upstream Bob changed::Run ./upstream_diff.sh and sync per PORTING.md"
+          fi

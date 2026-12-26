@@ -1,0 +1,222 @@
+// repair() closes and tidies a mesh, deform("noise") makes one rough, and scatter() finds places on it.
+
+namespace bob.mend
+
+/// Of each face, 1 if it has an open edge, + 2 one that it shares with one other face, + 4 one with
+/// more, and the faces that share an edge with it alone: twice their number, + 1 if they run along
+/// it the same way.
+@inline(never)
+fn beside(m: bob.mesh.Mesh, mut near: Vec<Vec<u32>>) -> Vec<u8> {
+    let all = bob.ops.face_sides(m)
+    let kind: Vec<u8> = bob.math.filled(m.faces.len(), 0u8)
+    near = bob.math.lists(m.faces.len())
+    let i = 0u64
+    while i < all.len() {
+        let from = i
+        let a = all[i].0
+        let b = all[i].1
+        let f = all[i].2
+        while i < all.len() && all[i].0 == a && all[i].1 == b {
+            i += 1
+        }
+        let k = std.num.min(i - from, 3)
+        let j = from
+        while j < i {
+            let idx = all[j].2
+            let bit = ((1u32 << ((k - 1) & 3).to_u32()) & 255).to_u8()
+            kind[idx] = kind[idx] | bit
+            j += 1
+        }
+        if k == 2 {
+            let g = all[from + 1].2
+            let same = if bob.ops.runs(m.faces[f], a, b) == bob.ops.runs(m.faces[g], a, b) { 1u64 } else { 0u64 }
+            near[f].push((g * 2 + same).to_u32())
+            near[g].push((f * 2 + same).to_u32())
+        }
+    }
+    kind
+}
+
+/// Joins points within `tol` (at least a billionth of the size), drops faces that are there twice or
+/// stick out of a closed surface, turns faces the way their neighbours are (`wind`), and closes
+/// holes (`fill`).
+@inline(never)
+pub fn repair(mut m: bob.mesh.Mesh, tol0: f64, fill: bool, wind: bool) {
+    let (lo, hi) = m.bbox()
+    let tol = bob.math.fmax(tol0, lo.sub(hi).len() * 1e-9)
+    bob.mesh.weld(mut m, tol)
+    // Two faces of the same points have the same sum.
+    let keys: Vec<u64> = Vec.new()
+    for f in m.faces {
+        let k = 0u64
+        for v in f {
+            let hv = bob.math.hash32(v).to_u64()
+            k = k.wrapping_add(hv.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 ^ v.to_u64()))
+        }
+        keys.push(k)
+    }
+    let last = std.u64.MAX
+    let ord = bob.math.sort_order(keys)
+    for i in ord {
+        if last == keys[i] {
+            m.faces[i].clear()
+        }
+        last = keys[i]
+    }
+    bob.csg.fix_tjunctions(mut m, tol)
+    let near: Vec<Vec<u32>> = Vec.new()
+    loop {
+        // This drops the faces without points.
+        bob.mesh.weld(mut m, tol)
+        let kind = beside(m, mut near)
+        let fins = false
+        let fi = 0u64
+        while fi < m.faces.len() {
+            let k = kind[fi]
+            // An open edge, and one of more than two faces or none that it shares.
+            if k & 5 == 5 || k == 1 {
+                m.faces[fi].clear()
+                fins = true
+            }
+            fi += 1
+        }
+        if !fins {
+            break
+        }
+    }
+    // 1: as it is, 2: turned over. Of each piece, the way more of its faces are stays.
+    let way: Vec<u8> = bob.math.filled(if wind { near.len() } else { 0 }, 0u8)
+    let f = 0u64
+    while f < way.len() {
+        let piece: Vec<u32> = Vec.new()
+        if way[f] == 0 {
+            way[f] = 1
+            piece.push(f.to_u32())
+        }
+        let i = 0u64
+        let over = 0u64
+        while i < piece.len() {
+            let a = piece[i].to_u64()
+            i += 1
+            if way[a] == 2 {
+                over += 1
+            }
+            for b in near[a] {
+                let turned = (b & 1 == 1) == (way[a] == 1)
+                let w = (b / 2).to_u64()
+                if way[w] == 0 {
+                    way[w] = if turned { 2u8 } else { 1u8 }
+                    piece.push(b / 2)
+                }
+            }
+        }
+        let turn = if over * 2 > piece.len() { 1u8 } else { 2u8 }
+        for b in piece {
+            let idx = b.to_u64()
+            if way[idx] == turn {
+                m.faces[idx].reverse()
+            }
+        }
+        f += 1
+    }
+    if fill {
+        let loops = match bob.csg.boundary_loops(m) {
+            .Some(ls) => ls,
+            .None => Vec.new(),
+        }
+        for l in loops {
+            // The other way round than the faces beside it.
+            let r: Vec<bob.math.V3> = bob.math.room(l.len())
+            let i = l.len()
+            while i > 0 {
+                i -= 1
+                r.push(l[i])
+            }
+            bob.ops.add_face(mut m, r)
+        }
+        bob.mesh.weld(mut m, tol)
+        bob.csg.fix_tjunctions(mut m, tol)
+    }
+    bob.csg.drop_unused(mut m)
+    if wind {
+        m.orient()
+    }
+}
+
+/// Moves each point of m along its normal by up to `by`, as fractal noise with features of about
+/// 1 / `scale` has it. With `n`, edges are first cut to no more than an n-th of the size.
+@inline(never)
+pub fn roughen(m: bob.mesh.Mesh, by: f64, scale: f64, seed: f64, octaves: u64, n: u64) -> bob.mesh.Mesh {
+    let tris = m.tri_mesh()
+    let (lo, hi) = m.bbox()
+    let o = if n > 0 {
+        let long = bob.ops.longest_edge(tris.0, tris.1)
+        let k = (long * n.to_f64() / bob.math.fmax(lo.sub(hi).len(), 1e-300)).ceil()
+        let most = (200000.0 / tris.1.len().to_f64()).sqrt()
+        bob.ops.deform_grid(m, tris.0, tris.1, bob.math.clamp(k, 1.0, most.max(1.0)).to_u64(), lo.sub(hi).len() * 1e-9)
+    } else {
+        m.clone()
+    }
+    let normals: Vec<bob.math.V3> = bob.math.filled(o.verts.len(), bob.math.V3.zero())
+    for f in o.faces {
+        let d = o.face_normal(f)
+        for v in f {
+            let c = normals[v.to_u64()]
+            normals[v.to_u64()] = c.add(d)
+        }
+    }
+    o.hold()
+    let i = 0u64
+    while i < o.verts.len() {
+        let p = o.verts[i]
+        let d = normals[i]
+        o.verts[i] = p.add(d.norm().mul(by * (noise(p.mul(scale), seed, octaves) * 2.0 - 1.0)))
+        i += 1
+    }
+    o.drape(.None)
+    o
+}
+
+/// Smooth noise from 0 to 1 at p.
+@inline(never)
+pub fn noise(p: bob.math.V3, seed: f64, octaves: u64) -> f64 {
+    bob.render.fbm(p.add(bob.math.vf(17.17, 31.31, 7.77).mul(seed)), octaves)
+}
+
+/// `n` places on the faces of m that `sel` picks (all with ""), as many everywhere by area; none if it
+/// picks no face.
+@inline(never)
+pub fn scatter(m: bob.mesh.Mesh, n: u64, sel: str, seed: f64) -> Vec<bob.math.V3> {
+    let ts = bob.csg.tri_list(m)
+    // The picked area up to each triangle's end.
+    let ends: Vec<f64> = Vec.new()
+    let area = 0.0
+    let last = 0u64
+    let i = 0u64
+    while i < ts.len() {
+        let t = ts[i]
+        let d = bob.math.tri_normal(t.0, t.1, t.2)
+        if bob.inset.picked(sel, d.norm()) && d.len() > 0.0 {
+            area = area + d.len()
+            last = i
+        }
+        ends.push(area)
+        i += 1
+    }
+    let out: Vec<bob.math.V3> = Vec.new()
+    let k = 0u64
+    let count = if area > 0.0 { n } else { 0u64 }
+    let i = 0u64
+    while i < count {
+        let at = area * (i.to_f64() + bob.lang.rand((i * 3).to_f64(), seed)) / n.to_f64()
+        while k < last && ends[k] <= at {
+            k += 1
+        }
+        let t = ts[k]
+        let r = bob.lang.rand((i * 3 + 1).to_f64(), seed).sqrt()
+        let s = bob.lang.rand((i * 3 + 2).to_f64(), seed)
+        out.push(t.0.mul(1.0 - r).add(t.1.mul(r * (1.0 - s))).add(t.2.mul(r * s)))
+        i += 1
+    }
+    out
+}
