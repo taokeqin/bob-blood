@@ -42,6 +42,15 @@ Or run from the package directly:
 blood run bob.main -- spec
 ```
 
+## Demo: Armillary Reactor
+
+<a href="demos/armillary_reactor/hero.png"><img src="demos/armillary_reactor/hero.png" alt="Armillary Reactor hero render" width="720"></a>
+
+![Armillary Reactor loop](demos/armillary_reactor/loop.gif)
+
+1920×1080 path-traced hero still and a seamless 24-frame promo loop, pure script — see
+[`demos/armillary_reactor/`](demos/armillary_reactor/) for the scripts and commands.
+
 ## Quick use
 
 ```sh
