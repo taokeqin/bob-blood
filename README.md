@@ -48,8 +48,16 @@ blood run bob.main -- spec
 
 ![Armillary Reactor loop](demos/armillary_reactor/loop.gif)
 
-1920×1080 path-traced hero still and a seamless 24-frame promo loop, pure script — see
-[`demos/armillary_reactor/`](demos/armillary_reactor/) for the scripts and commands.
+1920×1080 path-traced hero still, a seamless 24-frame promo loop, and an animated interactive
+**Three.js / WebGL** viewer — see [`demos/armillary_reactor/`](demos/armillary_reactor/).
+The viewer loads the animated GLB exported by `bob-blood`:
+
+```sh
+# local preview (Three.js 0.169 is vendored; no network needed)
+python3 -m http.server 8080   # open http://localhost:8080/
+```
+
+Live page: https://taokeqin.github.io/bob-blood/
 
 ## Quick use
 
