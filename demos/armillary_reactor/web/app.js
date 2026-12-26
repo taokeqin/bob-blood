@@ -154,67 +154,87 @@ let model = null;
 const clock = new THREE.Clock();
 
 const loader = new GLTFLoader();
-loader.load(
-  './demos/armillary_reactor/armillary_loop.glb',
-  (gltf) => {
-    model = gltf.scene;
-    scene.add(model);
 
-    let strongest = null;
-    model.traverse((obj) => {
-      if (obj.isMesh) {
-        obj.castShadow = true;
-        obj.receiveShadow = true;
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        for (const mat of mats) {
-          if (!mat) continue;
-          mat.envMapIntensity = 0.65;
-          if (typeof mat.emissiveIntensity === 'number' && mat.emissiveIntensity > 5) {
-            mat.emissiveIntensity *= 0.55;
-          }
-          if (mat.transmission > 0) {
-            mat.thickness = Math.max(mat.thickness || 0, 0.35);
-            mat.ior = mat.ior || 1.45;
-          }
+function onProgress(evt) {
+  if (evt.total) {
+    const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+    barEl.style.width = pct + '%';
+  }
+}
+
+function onError(err) {
+  console.error(err);
+  fail('Could not load armillary_loop.glb.');
+}
+
+function setupModel(gltf) {
+  model = gltf.scene;
+  scene.add(model);
+
+  let strongest = null;
+  model.traverse((obj) => {
+    if (obj.isMesh) {
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        mat.envMapIntensity = 0.65;
+        if (typeof mat.emissiveIntensity === 'number' && mat.emissiveIntensity > 5) {
+          mat.emissiveIntensity *= 0.55;
+        }
+        if (mat.transmission > 0) {
+          mat.thickness = Math.max(mat.thickness || 0, 0.35);
+          mat.ior = mat.ior || 1.45;
         }
       }
-      if (obj.isLight) {
-        if (obj.isSpotLight && (!strongest || obj.intensity > strongest.intensity)) strongest = obj;
-        obj.frustumCulled = false;
-      }
-    });
-
-    if (strongest) {
-      strongest.castShadow = true;
-      strongest.shadow.mapSize.set(1024, 1024);
-      strongest.shadow.bias = -0.0004;
-      strongest.shadow.normalBias = 0.02;
-      strongest.shadow.camera.near = 0.3;
-      strongest.shadow.camera.far = 16;
-      strongest.shadow.camera.updateProjectionMatrix();
     }
-
-    if (gltf.animations && gltf.animations.length) {
-      mixer = new THREE.AnimationMixer(model);
-      const clip = gltf.animations[0];
-      const action = mixer.clipAction(clip);
-      action.play();
+    if (obj.isLight) {
+      if (obj.isSpotLight && (!strongest || obj.intensity > strongest.intensity)) strongest = obj;
+      obj.frustumCulled = false;
     }
+  });
 
-    barEl.style.width = '100%';
-    window.setTimeout(() => loaderEl.classList.add('done'), 240);
-  },
-  (evt) => {
-    if (evt.total) {
-      const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
-      barEl.style.width = pct + '%';
-    }
-  },
-  (err) => {
-    console.error(err);
-    fail('Could not load armillary_loop.glb. Serve this folder with a local HTTP server (file:// blocks GLB loading).');
-  },
-);
+  if (strongest) {
+    strongest.castShadow = true;
+    strongest.shadow.mapSize.set(1024, 1024);
+    strongest.shadow.bias = -0.0004;
+    strongest.shadow.normalBias = 0.02;
+    strongest.shadow.camera.near = 0.3;
+    strongest.shadow.camera.far = 16;
+    strongest.shadow.camera.updateProjectionMatrix();
+  }
+
+  if (gltf.animations && gltf.animations.length) {
+    mixer = new THREE.AnimationMixer(model);
+    const clip = gltf.animations[0];
+    const action = mixer.clipAction(clip);
+    action.play();
+  }
+
+  barEl.style.width = '100%';
+  window.setTimeout(() => loaderEl.classList.add('done'), 240);
+}
+
+const embedded = document.getElementById('glb-data');
+if (embedded && embedded.textContent.trim()) {
+  const raw = embedded.textContent.trim();
+  const bin = atob(raw);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  barEl.style.width = '100%';
+  loader.parse(bytes.buffer, '', setupModel, onError);
+} else {
+  loader.load(
+    './demos/armillary_reactor/armillary_loop.glb',
+    setupModel,
+    onProgress,
+    (err) => {
+      console.error(err);
+      fail('Could not load armillary_loop.glb. Serve this folder with a local HTTP server (file:// blocks GLB loading).');
+    },
+  );
+}
 
 orbitBtn.addEventListener('click', () => {
   controls.autoRotate = !controls.autoRotate;

@@ -31,18 +31,19 @@ Render time on the machine used for these files (8 logical threads, Apple silico
 
 ## Interactive WebGL version
 
-The repo root `index.html` loads `armillary_loop.glb` into a Three.js scene with orbit controls,
-animated rings/gear/shards, metallic PBR materials, bloom and ACES tone mapping. All JS runtime
-files are vendored under `web/vendor/`, so it runs offline from any static server:
+The repo root `index.html` is a single self-contained file: the bundled Three.js 0.169 runtime,
+`app.js`, CSS and `armillary_loop.glb` are inlined, so it opens directly from `file://` with no
+server and no network requests.
 
 ```sh
-# from the repository root
-python3 -m http.server 8080
-# open http://localhost:8080/
+open index.html           # macOS, or drag index.html into any browser
 ```
 
-Published with GitHub Pages (branch `main`, path `/`): https://taokeqin.github.io/bob-blood/
-(or the account's GitHub Pages custom domain).
+Source for the viewer lives in `web/app.js` + `web/style.css` + `web/vendor/`; the inline build
+was bundled with esbuild (`app.js` imports rewritten to the vendored files, GLB base64-encoded).
+
+Published with GitHub Pages (branch `main`, path `/`):
+https://hacken.fun/bob-blood/ (https://taokeqin.github.io/bob-blood/ redirects there).
 
 ## What it shows
 

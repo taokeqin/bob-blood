@@ -50,11 +50,13 @@ blood run bob.main -- spec
 
 1920×1080 path-traced hero still, a seamless 24-frame promo loop, and an animated interactive
 **Three.js / WebGL** viewer — see [`demos/armillary_reactor/`](demos/armillary_reactor/).
-The viewer loads the animated GLB exported by `bob-blood`:
+The viewer loads the animated GLB exported by `bob-blood`. The root `index.html` is a **single
+self-contained file** (Three.js 0.169 bundle and the GLB are inlined), so it opens by double-click
+with no server and no network:
 
 ```sh
-# local preview (Three.js 0.169 is vendored; no network needed)
-python3 -m http.server 8080   # open http://localhost:8080/
+open index.html          # macOS
+# or just drag index.html into any browser
 ```
 
 Live page: https://taokeqin.github.io/bob-blood/
