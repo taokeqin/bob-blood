@@ -42,24 +42,23 @@ Or run from the package directly:
 blood run bob.main -- spec
 ```
 
-## Demo: Armillary Reactor
+## Demo: Blood Core
 
-<a href="demos/armillary_reactor/hero.png"><img src="demos/armillary_reactor/hero.png" alt="Armillary Reactor hero render" width="720"></a>
+<a href="demos/blood_core/hero.png"><img src="demos/blood_core/hero.png" alt="Blood Core hero render" width="720"></a>
 
-![Armillary Reactor loop](demos/armillary_reactor/loop.gif)
+![Blood Core loop](demos/blood_core/loop.gif)
 
-1920×1080 path-traced hero still, a seamless 24-frame promo loop, and an animated interactive
-**Three.js / WebGL** viewer — see [`demos/armillary_reactor/`](demos/armillary_reactor/).
-The viewer loads the animated GLB exported by `bob-blood`. The root `index.html` is a **single
-self-contained file** (Three.js 0.169 bundle and the GLB are inlined), so it opens by double-click
-with no server and no network:
+A crimson reactor forged from one Bob script: 1920×1080 path-traced hero still, a seamless
+24-frame loop, and an animated interactive **Three.js / WebGL** viewer in a single offline HTML
+file — see [`demos/blood_core/`](demos/blood_core/).
 
 ```sh
-open index.html          # macOS
-# or just drag index.html into any browser
+open demos/blood_core/index.html      # or root index.html; no server, no network
 ```
 
-Live page: https://taokeqin.github.io/bob-blood/
+Live page: https://hacken.fun/bob-blood/ (https://taokeqin.github.io/bob-blood/ redirects there).
+
+Earlier demo: [Armillary Reactor](demos/armillary_reactor/) (same pipeline, cyan/magenta palette).
 
 ## Quick use
 

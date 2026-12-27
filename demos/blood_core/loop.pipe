@@ -1,0 +1,134 @@
+# BLOOD CORE — crimson loop (2 seconds, seamless).
+# Render: bob render --out demos/blood_core/loop.gif demos/blood_core/loop.pipe
+
+smooth(34)
+
+# ---- pedestal ---------------------------------------------------------------
+base = cyl(1.55, 0.18, segs=128, z0=0)
+  | bevel(all, 0.045, segs=5)
+  | mat("gunmetal", color=(0.02, 0.025, 0.035), metallic=0.9, roughness=0.24)
+
+plinth = cyl(1.26, 0.24, segs=128, z0=0.18)
+  | bevel(all, 0.035, segs=5)
+  | mat("obsidian", color=(0.012, 0.016, 0.026), metallic=0.25, roughness=0.14, clearcoat=0.85)
+
+trim = torus(1.38, 0.022, segs=128, rings=16)
+  | move(0, 0, 0.19)
+  | mat("gold_trim", color=(0.95, 0.68, 0.22), metallic=1, roughness=0.16)
+
+floor_glow = torus(1.06, 0.020, segs=128, rings=16)
+  | move(0, 0, 0.425)
+  | mat("blood_glow", color=(1.0, 0.06, 0.10), emissive=(1.0, 0.025, 0.07), emission=12)
+
+floor_glow2 = torus(1.16, 0.012, segs=128, rings=12)
+  | move(0, 0, 0.43)
+  | mat("ember_glow", color=(1.0, 0.42, 0.10), emissive=(1.0, 0.28, 0.04), emission=10)
+
+# ---- orbital core -----------------------------------------------------------
+CZ = 1.62
+
+core_glass = sphere(0.64, segs=72, rings=36)
+  | move(0, 0, CZ)
+  | mat("glass", color=(1.0, 0.82, 0.78), roughness=0.015)
+
+core_plasma = sphere(0.34, segs=72, rings=36)
+  | move(0, 0, CZ)
+  | mat("plasma", color=(1.0, 0.52, 0.16), emissive=(1.0, 0.36, 0.08), emission=16)
+
+core_shell = sphere(0.40, segs=48, rings=24)
+  | move(0, 0, CZ)
+  | mat("plasma_shell", color=(1.0, 0.08, 0.12), roughness=0.2, alpha=0.2, transmission=0.4)
+
+# ---- armillary rings and gear halo -----------------------------------------
+halo_gear = gear(44, module=0.045, h=0.10, bore=0.78)
+  | rot(0, 0, 360 * t)
+  | rot(90, 0, 0)
+  | move(0, 0, CZ)
+  | mat("brass", roughness=0.22, metallic=0.95)
+
+ring_gold = torus(0.98, 0.046, segs=144, rings=28)
+  | rot(68, 0, 0)
+  | rot(0, 0, 24 + 180 * t)
+  | move(0, 0, CZ)
+  | mat("gold", roughness=0.10)
+
+ring_chrome = torus(1.08, 0.030, segs=144, rings=24)
+  | rot(16, 58, 0)
+  | rot(0, 0, -180 * t)
+  | move(0, 0, CZ)
+  | mat("chrome", roughness=0.07)
+
+ring_copper = torus(0.84, 0.026, segs=128, rings=24)
+  | rot(0, 20, 56)
+  | rot(28, 0, 0)
+  | rot(0, 0, 180 * t)
+  | move(0, 0, CZ)
+  | mat("copper", roughness=0.18)
+
+arc_cyan = torus(0.73, 0.014, segs=128, rings=12)
+  | rot(26, 62, 12)
+  | rot(0, 0, -180 * t)
+  | move(0, 0, CZ)
+  | mat("crimson_arc", color=(1.0, 0.05, 0.10), emissive=(1.0, 0.02, 0.07), emission=18)
+
+arc_magenta = torus(0.70, 0.012, segs=128, rings=12)
+  | rot(64, 12, 47)
+  | rot(0, 0, 180 * t)
+  | move(0, 0, CZ)
+  | mat("gold_arc", color=(1.0, 0.48, 0.10), emissive=(1.0, 0.32, 0.05), emission=15)
+
+# ---- floating shards and embers --------------------------------------------
+shards = join([box(0.22, 0.62, 0.11)
+  | bevel(all, 0.018, segs=2)
+  | scale(1.0, 0.72 + 0.45 * rand(i, seed=3), 1.0)
+  | rot(18 + 64 * rand(i, seed=4), 12 + 68 * rand(i, seed=5), 55 * rand(i, seed=6))
+  | move(2.42 * cos(radians(14 + 47 * i)), 2.42 * sin(radians(14 + 47 * i)), 0.95 + 0.95 * rand(i, seed=7))
+  for i in range(8) if i != 6])
+  | rot(0, 0, 180 * t)
+  | mat("shard", color=(0.10, 0.02, 0.025), metallic=0.92, roughness=0.12, clearcoat=0.7)
+
+shards_gold = join([box(0.07, 0.22, 0.05)
+  | bevel(all, 0.009, segs=2)
+  | rot(30 * rand(i, seed=14), 45 * rand(i, seed=15), 70 * rand(i, seed=16))
+  | move(1.55 * cos(radians(12 + 71 * i)), 1.55 * sin(radians(12 + 71 * i)), 1.55 + 0.75 * sin(i * 1.9))
+  for i in range(7)])
+  | rot(0, 0, -180 * t)
+  | mat("gold", roughness=0.11)
+
+embers = join([sphere(0.030 + 0.028 * rand(i, seed=21), segs=24, rings=12)
+  | move((1.15 + 0.9 * rand(i, seed=22)) * cos(radians(19 + 43 * i)), (1.15 + 0.9 * rand(i, seed=22)) * sin(radians(19 + 43 * i)), 0.85 + 1.7 * rand(i, seed=23))
+  for i in range(18)])
+  | rot(0, 0, 90 * t)
+  | mat("ember", color=(1.0, 0.34, 0.12), emissive=(1.0, 0.19, 0.05), emission=11)
+
+# ---- altar markings on the dark floor --------------------------------------
+stage_ring = torus(2.28, 0.012, segs=160, rings=12)
+  | move(0, 0, 0.012)
+  | mat("stage_blood", color=(0.9, 0.04, 0.08), emissive=(1.0, 0.02, 0.06), emission=4.5)
+
+stage_inner = torus(1.86, 0.007, segs=144, rings=12)
+  | move(0, 0, 0.010)
+  | mat("stage_amber", color=(0.95, 0.30, 0.04), emissive=(1.0, 0.24, 0.02), emission=3.2)
+
+ticks = join([box(0.038, 0.24 if i % 3 == 0 else 0.12, 0.012)
+  | move(0, -2.58, 0.012)
+  | rot(0, 0, 10 * i, origin=(0, 0, 0))
+  for i in range(36)])
+  | mat("stage_tick", color=(0.16, 0.03, 0.035), metallic=0.75, roughness=0.24, emissive=(0.45, 0.025, 0.04), emission=1.5)
+
+# ---- stage -----------------------------------------------------------------
+ground(color=(0.008, 0.003, 0.005), roughness=0.12, clearcoat=0.62)
+world(color=(0.0028, 0.0007, 0.0018), strength=0.55)
+fog(amount=0.013, height=3.2)
+
+light("area", at=(-3.8, -3.6, 4.8), look=(0, 0, 1.35), power=1450, size=3.0, color=(1.0, 0.91, 0.84))
+light("area", at=(4.4, 3.2, 2.6), look=(0, 0, 1.3), power=1550, size=2.2, color=(1.0, 0.018, 0.045))
+light("area", at=(-3.4, 3.8, 1.4), look=(0, 0, 1.2), power=620, size=1.8, color=(1.0, 0.22, 0.06))
+light("area", at=(1.4, 1.2, 6.0), look=(0, 0, 1.2), power=760, size=3.0, color=(0.52, 0.60, 1.0))
+light("point", at=(0, 0, CZ), power=30, radius=0.08, color=(1.0, 0.06, 0.03))
+
+ang = radians(15) * sin(pi * t)
+ca = cos(ang)
+sa = sin(ang)
+camera((4.25 * ca + 6.15 * sa, 4.25 * sa - 6.15 * ca, 3.22), (0, 0, 1.08), fov=34, aperture=0.028, focus=7.45)
+render(size=(720, 405), spp=8, bounces=10, denoise=true, bloom=0.24, lens=0.30, tonemap="aces", threads=8, frames=24, fps=12)
