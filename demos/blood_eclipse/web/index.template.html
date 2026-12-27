@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Blood Eclipse — bob-blood</title>
+  <meta name="description" content="Blood Eclipse — an eclipse over black water, path traced from one Bob script ported from Rattle to Blood, kept alive live in WebGL.">
+  <meta name="theme-color" content="#050102">
+  <style>
+__STYLE__
+  </style>
+</head>
+<body>
+  <canvas id="gl" aria-label="Blood Eclipse — live WebGL artwork"></canvas>
+  <img id="fallback" alt="Blood Eclipse — a black moon in a blazing crimson corona between two obsidian monoliths, mirrored in black water" hidden>
+  <div class="veil" aria-hidden="true"></div>
+
+  <header class="top">
+    <a class="brand" href="https://github.com/taokeqin/bob-blood" target="_blank" rel="noreferrer">
+      <span class="sigil" aria-hidden="true"></span>
+      <span>BOB-BLOOD</span>
+    </a>
+    <div class="tags" aria-hidden="true">
+      <span>BOB 1.3.1</span><i></i>
+      <span>RATTLE → BLOOD</span><i></i>
+      <span>OPENCODE × DEEPSEEK FLASH 1214</span>
+    </div>
+    <div class="actions">
+      <button id="pause" type="button" aria-pressed="false">PAUSE MOTION</button>
+      <a class="gh" href="https://github.com/taokeqin/bob-blood" target="_blank" rel="noreferrer">GITHUB ↗</a>
+    </div>
+  </header>
+
+  <main class="hero-copy">
+    <p class="eyebrow">A RATTLE ENGINE, REWRITTEN IN BLOOD</p>
+    <h1>
+      <span class="up">Blood</span>
+      <em>eclipse</em>
+    </h1>
+    <p class="sub">One script. A black moon in a molten corona, obsidian sentinels and mirror-black water — path traced with <strong>bob-blood</strong>, then kept alive in WebGL.</p>
+    <div class="meta-row">
+      <a class="cta" href="https://github.com/taokeqin/bob-blood" target="_blank" rel="noreferrer"><span>VIEW THE PORT</span><b>↗</b></a>
+      <dl>
+        <div><dt>Hero</dt><dd>1920×1080 · 48 spp</dd></div>
+        <div><dt>Script</dt><dd>38k tris · 1 file</dd></div>
+        <div><dt>Loop</dt><dd>30 frames · 15 fps</dd></div>
+      </dl>
+    </div>
+  </main>
+
+  <footer class="foot" aria-hidden="true">
+    <span>MOVE TO SHIFT PERSPECTIVE</span><i></i>
+    <span>STIR THE WATER</span><i></i>
+    <span>SPACE TO PAUSE</span>
+  </footer>
+
+  <div id="loader" role="status" aria-live="polite">
+    <div class="loader-inner">
+      <div class="loader-ring" aria-hidden="true"></div>
+      <div class="loader-text">LIGHTING THE ECLIPSE</div>
+      <div class="loader-bar"><span id="bar"></span></div>
+    </div>
+  </div>
+
+  <script id="hero-src" type="text/plain">data:image/png;base64,__HERO_B64__</script>
+  <script>
+__SCRIPT__
+  </script>
+</body>
+</html>

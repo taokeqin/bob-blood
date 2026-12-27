@@ -42,23 +42,25 @@ Or run from the package directly:
 blood run bob.main -- spec
 ```
 
-## Demo: Blood Core
+## Demo: Blood Eclipse
 
-<a href="demos/blood_core/hero.png"><img src="demos/blood_core/hero.png" alt="Blood Core hero render" width="720"></a>
+<a href="demos/blood_eclipse/hero.png"><img src="demos/blood_eclipse/hero.png" alt="Blood Eclipse hero render" width="720"></a>
 
-![Blood Core loop](demos/blood_core/loop.gif)
+![Blood Eclipse loop](demos/blood_eclipse/loop.gif)
 
-A crimson reactor forged from one Bob script: 1920×1080 path-traced hero still, a seamless
-24-frame loop, and an animated interactive **Three.js / WebGL** viewer in a single offline HTML
-file — see [`demos/blood_core/`](demos/blood_core/).
+A black moon in a blazing crimson corona between obsidian sentinels, mirrored in black water.
+One Bob script: 1920×1080 path-traced hero still, a seamless 30-frame loop, and a single-file
+offline **WebGL** page with live embers, rippling water and pointer parallax — see
+[`demos/blood_eclipse/`](demos/blood_eclipse/).
 
 ```sh
-open demos/blood_core/index.html      # or root index.html; no server, no network
+open demos/blood_eclipse/index.html   # or root index.html; no server, no network
 ```
 
 Live page: https://hacken.fun/bob-blood/ (https://taokeqin.github.io/bob-blood/ redirects there).
 
-Earlier demo: [Armillary Reactor](demos/armillary_reactor/) (same pipeline, cyan/magenta palette).
+Earlier demos: [Blood Core](demos/blood_core/) (crimson porthole reactor, Three.js GLB viewer) and
+[Armillary Reactor](demos/armillary_reactor/) (cyan/magenta orbital core).
 
 ## Quick use
 
